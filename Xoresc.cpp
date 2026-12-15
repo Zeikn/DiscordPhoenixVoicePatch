@@ -16,6 +16,7 @@
 #include <objbase.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <audiopolicy.h>
 
 struct DynamicConfig {
     int bitrate;
@@ -38,34 +39,40 @@ struct DynamicConfig {
     uint32_t swap;
     uint32_t quality;
     int ctlResult;
-    uint32_t pad2;
+    uint32_t reserved6C;
     int complexity;
     int bandwidth;
     int signal;
     int vbr;
+
+    uint32_t reserved[6];
 };
 
 static_assert(offsetof(DynamicConfig, gainL) == 0x08, "cfg layout");
 static_assert(offsetof(DynamicConfig, gainR) == 0x0C, "cfg layout");
 static_assert(offsetof(DynamicConfig, quality) == 0x64, "cfg layout");
 static_assert(offsetof(DynamicConfig, encoder) == 0x48, "cfg layout");
+static_assert(offsetof(DynamicConfig, reserved6C) == 0x6C, "cfg layout");
 static_assert(offsetof(DynamicConfig, handle) == 0x50, "cfg layout");
 static_assert(offsetof(DynamicConfig, ctlResult) == 0x68, "cfg layout");
-static_assert(sizeof(DynamicConfig) == 0x80, "cfg size");
+static_assert(sizeof(DynamicConfig) == 0x98, "cfg size");
 static_assert(offsetof(DynamicConfig, complexity) == 0x70, "cfg layout");
 static_assert(offsetof(DynamicConfig, vbr) == 0x7C, "cfg layout");
+static_assert(sizeof(DynamicConfig) == 0x98, "cfg size");
 static const uint32_t kCfgVersionMin = 3;
 
 static_assert(offsetof(DynamicConfig, vbr) < 128, "cfg ctl offsets fit a disp8");
 
 static const uint32_t kCfgMagic = 0x31474658;
-static const uint32_t kCfgVersion = 4;
+static const uint32_t kCfgVersion = 5;
 
 static const uint32_t kCtlSetBitrate     = 4002;
 static const uint32_t kCtlSetMaxBandwidth = 4004;
 static const uint32_t kCtlSetVbr         = 4006;
 static const uint32_t kCtlSetComplexity  = 4010;
+static const uint32_t kCtlSetPacketLoss  = 4014;
 static const uint32_t kCtlSetSignal      = 4024;
+static const uint32_t kCtlResetState     = 4028;
 static const int32_t  kValBandwidthFullband = 1105;
 static const int32_t  kValSignalMusic       = 3002;
 static const int32_t  kValBandwidthNarrow    = 1101;
@@ -533,8 +540,8 @@ static std::vector<uint8_t> BuildStereoCave(uint64_t scratch, uint64_t cfg,
     auto u32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) c.push_back(uint8_t(v >> (8 * i))); };
     auto u64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) c.push_back(uint8_t(v >> (8 * i))); };
 
-    enum { kCopy = 0, kDone, kPass, kMono, kRingCheck, kHold, kNewFrame, kHaveIdx,
-           kRingLoop, kHoldLoop, kSaveLoop, kLabelCount };
+    enum { kCopy = 0, kDone, kPass, kMono, kRingCheck, kHold, kHoldReplay,
+           kNewFrame, kHaveIdx, kRingLoop, kHoldLoop, kSaveLoop, kLabelCount };
     size_t lbl[kLabelCount] = {};
     std::vector<std::pair<size_t, int>> fix;
     auto jump = [&](int label) {
@@ -630,11 +637,13 @@ static std::vector<uint8_t> BuildStereoCave(uint64_t scratch, uint64_t cfg,
     jumpCc(0x87, kNewFrame);
 
     lbl[kHold] = c.size();
+
     u8(0x85); u8(0xDB);
     jumpCc(kJe, kMono);
     u8(0x8B); u8(0x9E); u32(kScratchHoldOff);
     u8(0x83); u8(0xFB); u8(25);
     jumpCc(kJae, kMono);
+    lbl[kHoldReplay] = c.size();
     u8(0x83); u8(0xC3); u8(0x01);
     u8(0x89); u8(0x9E); u32(kScratchHoldOff);
     u8(0x4C); u8(0x8D); u8(0xBE); u32(kLastFrameOff);
@@ -771,6 +780,9 @@ struct RingTarget {
     bool swap = false;
 };
 
+static bool ClientCaptureName(const DWORD* pids, int pidCount, std::string& out,
+                              bool verbose = false);
+
 struct SourceArgs {
     const char* deviceSub;
     bool loopback;
@@ -785,12 +797,39 @@ struct SourceArgs {
     float lin;
     bool swap;
     int staleTicks;
+
+    volatile LONG pumpState;
+    volatile LONG reconnects;
+    volatile LONG lastError;
+    char endpoint[192];
     volatile LONG run;
     volatile LONG pkts;
     volatile LONG frames;
     volatile LONG monoFrames;
     volatile LONG failRead;
     volatile LONG failWrite;
+
+    bool debug;
+    volatile LONG printedState;
+    volatile LONG printedReconnects;
+    volatile LONG printedError;
+    char printedEndpoint[192];
+
+    char deviceName[64];
+    char pendingDevice[64];
+    volatile LONG deviceSwitch;
+
+    volatile LONG followClient;
+    DWORD clientPids[8];
+    int clientPidCount;
+    void SetDevice(const char* name)
+    {
+        size_t n = strlen(name);
+        if (n >= sizeof(pendingDevice)) n = sizeof(pendingDevice) - 1;
+        memcpy(pendingDevice, name, n);
+        pendingDevice[n] = 0;
+        InterlockedExchange(&deviceSwitch, 1);
+    }
 };
 
 static const int kMonoRunsFrames = 10;
@@ -1055,77 +1094,286 @@ static bool PickDevice(IMMDeviceEnumerator* en, const char* sub, bool loopback,
     return false;
 }
 
-static int SourceThread(void* raw)
-{
-    SourceArgs* a = (SourceArgs*)raw;
-    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+enum PumpState {
+    kPumpStarting = 0,
+    kPumpLive = 1,
+    kPumpReopening = 2,
+    kPumpStopped = 3,
+};
+
+static const HRESULT kHrNoEndpoint = HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+
+struct SourceEndpoint {
     IMMDeviceEnumerator* en = nullptr;
     IMMDevice* dev = nullptr;
     IAudioClient* ac = nullptr;
     IAudioCaptureClient* cap = nullptr;
     WAVEFORMATEX* wfx = nullptr;
+    HANDLE wake = nullptr;
+    double step = 1.0;
+    std::wstring id;
+};
 
-    HANDLE wake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    for (;;) {
-        hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                              __uuidof(IMMDeviceEnumerator), (void**)&en);
-        if (hr != S_OK || !en) break;
-
-        if (!PickDevice(en, a->deviceSub, a->loopback, &dev)) { hr = E_FAIL; break; }
-        hr = S_OK;
-        hr = dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ac);
-        if (hr != S_OK || !ac) break;
-        hr = ac->GetMixFormat(&wfx);
-        if (hr != S_OK || !wfx) break;
-        DWORD flags = a->loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
-        if (wake) flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-
-        hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1000000, 0, wfx, nullptr);
-        if (hr != S_OK || FAILED(hr)) {
-            flags &= ~AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-            hr = ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, wfx, nullptr);
-        }
-        if (hr != S_OK || FAILED(hr)) break;
-        if (wake && ac->SetEventHandle(wake) != S_OK) { CloseHandle(wake); wake = nullptr; }
-        hr = ac->GetService(__uuidof(IAudioCaptureClient), (void**)&cap);
-        if (hr != S_OK || !cap) break;
-        hr = ac->Start();
-        break;
+static const char* PumpErrorName(HRESULT hr)
+{
+    switch ((unsigned long)hr) {
+    case (unsigned long)AUDCLNT_E_DEVICE_INVALIDATED:     return "device invalidated";
+    case (unsigned long)AUDCLNT_E_RESOURCES_INVALIDATED:  return "resources invalidated";
+    case (unsigned long)AUDCLNT_E_SERVICE_NOT_RUNNING:    return "audio service not running";
+    case (unsigned long)AUDCLNT_E_ENDPOINT_CREATE_FAILED: return "endpoint could not be opened";
+    case (unsigned long)AUDCLNT_E_DEVICE_IN_USE:          return "device in use";
+    case (unsigned long)AUDCLNT_E_UNSUPPORTED_FORMAT:     return "format not supported";
+    case (unsigned long)AUDCLNT_E_BUFFER_ERROR:           return "buffer error";
+    case (unsigned long)kHrNoEndpoint:                    return "no endpoint matched";
     }
+    return "capture error";
+}
 
-    bool ready = hr == S_OK && cap;
-    printf("  [source] %s: %s (%s, %lu Hz, %u ch)\n", ready ? "live" : "failed",
-           ready ? DeviceName(dev).c_str() : "endpoint could not be opened",
-           a->loopback ? "loopback" : "input",
-           ready ? wfx->nSamplesPerSec : 0, ready ? wfx->nChannels : 0);
+static bool EndpointLost(HRESULT hr)
+{
+    return hr == AUDCLNT_E_DEVICE_INVALIDATED ||
+           hr == AUDCLNT_E_RESOURCES_INVALIDATED ||
+           hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+           hr == AUDCLNT_E_ENDPOINT_CREATE_FAILED;
+}
 
+static void CloseEndpoint(SourceEndpoint* ep)
+{
+    if (ep->ac) ep->ac->Stop();
+    if (ep->cap) ep->cap->Release();
+    if (ep->ac) ep->ac->Release();
+    if (ep->dev) ep->dev->Release();
+    if (ep->en) ep->en->Release();
+    if (ep->wfx) CoTaskMemFree(ep->wfx);
+    if (ep->wake) CloseHandle(ep->wake);
+    *ep = SourceEndpoint();
+}
+
+static bool EndpointId(IMMDevice* dev, std::wstring* out)
+{
+    out->clear();
+    LPWSTR id = nullptr;
+    if (dev->GetId(&id) != S_OK || !id) return false;
+    *out = id;
+    CoTaskMemFree(id);
+    return !out->empty();
+}
+
+static bool DefaultEndpointId(IMMDeviceEnumerator* en, bool loopback, std::wstring* out)
+{
+    out->clear();
+    if (!en) return false;
+    IMMDevice* dev = nullptr;
+    if (en->GetDefaultAudioEndpoint(loopback ? eRender : eCapture, eConsole, &dev) != S_OK ||
+        !dev)
+        return false;
+    bool ok = EndpointId(dev, out);
+    dev->Release();
+    return ok;
+}
+
+static HRESULT OpenEndpoint(SourceEndpoint* ep, const SourceArgs* a)
+{
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                  __uuidof(IMMDeviceEnumerator), (void**)&ep->en);
+    if (hr != S_OK || !ep->en) { ep->en = nullptr; return hr == S_OK ? E_FAIL : hr; }
+
+    if (!PickDevice(ep->en, a->deviceSub, a->loopback, &ep->dev) || !ep->dev) {
+        ep->dev = nullptr;
+        return kHrNoEndpoint;
+    }
+    hr = ep->dev->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, (void**)&ep->ac);
+    if (hr != S_OK || !ep->ac) { ep->ac = nullptr; return hr == S_OK ? E_FAIL : hr; }
+    hr = ep->ac->GetMixFormat(&ep->wfx);
+    if (hr != S_OK || !ep->wfx) { ep->wfx = nullptr; return hr == S_OK ? E_FAIL : hr; }
+
+    ep->wake = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    DWORD flags = a->loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : 0;
+    if (ep->wake) flags |= AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+
+    hr = ep->ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 1000000, 0, ep->wfx, nullptr);
+    if (hr != S_OK || FAILED(hr)) {
+        flags &= ~AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+        hr = ep->ac->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000, 0, ep->wfx, nullptr);
+    }
+    if (hr != S_OK || FAILED(hr)) return hr;
+    if (ep->wake && ep->ac->SetEventHandle(ep->wake) != S_OK) {
+        CloseHandle(ep->wake);
+        ep->wake = nullptr;
+    }
+    hr = ep->ac->GetService(__uuidof(IAudioCaptureClient), (void**)&ep->cap);
+    if (hr != S_OK || !ep->cap) { ep->cap = nullptr; return hr == S_OK ? E_FAIL : hr; }
+    hr = ep->ac->Start();
+    if (hr != S_OK) return hr;
+    ep->step = ep->wfx->nSamplesPerSec
+        ? (double)ep->wfx->nSamplesPerSec / 48000.0 : 1.0;
+    EndpointId(ep->dev, &ep->id);
+    return S_OK;
+}
+
+static void PrintPumpStatus(SourceArgs* a, const char* prefix, bool force)
+{
+    char ep[sizeof(a->endpoint)];
+    memcpy(ep, a->endpoint, sizeof(ep));
+    const LONG st = a->pumpState;
+    ep[sizeof(ep) - 1] = 0;
+    if (st != kPumpLive) ep[0] = 0;
+    const LONG err = a->lastError;
+    const LONG rcs = a->reconnects;
+    if (!force && !a->debug &&
+        st == a->printedState && err == a->printedError &&
+        rcs == a->printedReconnects && !strcmp(ep, a->printedEndpoint))
+        return;
+    memcpy(a->printedEndpoint, ep, sizeof(a->printedEndpoint));
+    a->printedState = st;
+    a->printedError = err;
+    a->printedReconnects = rcs;
+    const char* state = st == kPumpLive ? "live" :
+                        st == kPumpReopening ? "reopening" :
+                        st == kPumpStopped ? "stopped" : "starting";
+    printf("%s %s", prefix, state);
+    if (ep[0]) printf(" on \"%s\"", ep);
+    printf("%s", a->followClient ? " (following the client input)" : "");
+    printf("  reconnects %ld  last error %s\n", (long)a->reconnects,
+           err ? PumpErrorName((HRESULT)err) : "none");
+    printf("%s   packets %ld  frames %ld  read-fail %ld  write-fail %ld  rings %d  "
+           "placed %ld  gain %.1f dB%s\n", prefix, (long)a->pkts, (long)a->frames,
+           (long)a->failRead, (long)a->failWrite, a->ringCount, (long)a->monoFrames,
+           a->gainSet ? a->gainDb : 0.0f, a->swap ? "  swapped" : "");
+}
+
+static int SourceThread(void* raw)
+{
+    SourceArgs* a = (SourceArgs*)raw;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+
+    SourceEndpoint ep;
     Resamp rs;
-    double step = ready && wfx->nSamplesPerSec
-        ? (double)wfx->nSamplesPerSec / 48000.0 : 1.0;
     float pairs[960 * 2];
     DWORD lastStatus = GetTickCount();
-    while (ready && a->run) {
-        UINT32 queued = 0;
-        if (cap->GetNextPacketSize(&queued) != S_OK) {
-            printf("  [source] GetNextPacketSize failed; pump stopped\n");
-            break;
-        }
-        if (!queued) {
+    DWORD lastPoll = 0;
+    DWORD lastFollow = 0;
+    DWORD backoffMs = 0;
+    int drainFailures = 0;
+    bool opened = false;
 
-            if (wake) WaitForSingleObject(wake, 50);
+    while (a->run) {
+        DWORD now = GetTickCount();
+
+        if (InterlockedExchange(&a->deviceSwitch, 0)) {
+            char next[sizeof(a->deviceName)];
+            memcpy(next, a->pendingDevice, sizeof(next));
+            next[sizeof(next) - 1] = 0;
+            if (_stricmp(next, a->deviceName)) {
+                memcpy(a->deviceName, next, sizeof(a->deviceName));
+                a->deviceSub = _stricmp(a->deviceName, "default") ? a->deviceName : nullptr;
+                if (ep.cap) {
+                    printf("  [source] device -> %s; reopening\n", a->deviceName);
+                    InterlockedExchange(&a->pumpState, kPumpReopening);
+                    a->endpoint[0] = 0;
+                    CloseEndpoint(&ep);
+                    a->staged = 0;
+                    rs = Resamp();
+                }
+            }
+        }
+
+        if (a->followClient && now - lastFollow >= 2000) {
+            lastFollow = now;
+            std::string want;
+            if (ClientCaptureName(a->clientPids, a->clientPidCount, want) &&
+                _stricmp(want.c_str(), a->deviceName))
+                a->SetDevice(want.c_str());
+        }
+
+        if (ep.cap && !a->deviceSub && now - lastPoll >= 2000) {
+            lastPoll = now;
+            std::wstring cur;
+            if (DefaultEndpointId(ep.en, a->loopback, &cur) && cur != ep.id) {
+                printf("  [source] default endpoint changed; reopening\n");
+                InterlockedExchange(&a->pumpState, kPumpReopening);
+                a->endpoint[0] = 0;
+                CloseEndpoint(&ep);
+                a->staged = 0;
+                rs = Resamp();
+            }
+        }
+
+        if (!ep.cap) {
+
+            InterlockedExchange(&a->pumpState, opened ? kPumpReopening : kPumpStarting);
+            HRESULT oh = OpenEndpoint(&ep, a);
+            if (oh != S_OK) {
+                InterlockedExchange(&a->lastError, (LONG)oh);
+
+                InterlockedExchange(&a->pumpState, kPumpReopening);
+                CloseEndpoint(&ep);
+                a->endpoint[0] = 0;
+                if (!backoffMs)
+                    printf("  [source] %s (0x%08lx); retrying\n",
+                           PumpErrorName(oh), (unsigned long)oh);
+
+                DWORD waitMs = backoffMs ? backoffMs : 250;
+                backoffMs = waitMs >= 2000 ? 2000 : waitMs * 2;
+                for (DWORD t = 0; t < waitMs && a->run; t += 50) Sleep(50);
+                continue;
+            }
+            backoffMs = 0;
+            drainFailures = 0;
+            a->staged = 0;
+            rs = Resamp();
+            std::string name = DeviceName(ep.dev);
+            if (name.size() >= sizeof(a->endpoint)) name.resize(sizeof(a->endpoint) - 1);
+            memcpy(a->endpoint, name.c_str(), name.size() + 1);
+            InterlockedExchange(&a->lastError, 0);
+            if (opened) InterlockedIncrement(&a->reconnects);
+            opened = true;
+            InterlockedExchange(&a->pumpState, kPumpLive);
+            printf("  [source] %s: live (%s, %lu Hz, %u ch)\n",
+                   a->reconnects ? "reconnected" : "locked on", name.c_str(),
+                   (unsigned long)ep.wfx->nSamplesPerSec, ep.wfx->nChannels);
+        }
+
+        bool rebuild = false;
+        UINT32 queued = 0;
+        HRESULT hr = ep.cap->GetNextPacketSize(&queued);
+        if (hr != S_OK) {
+
+            if (EndpointLost(hr) || ++drainFailures >= 3) {
+                printf("  [source] %s (0x%08lx); reopening\n",
+                       PumpErrorName(hr), (unsigned long)hr);
+                InterlockedExchange(&a->lastError, (LONG)hr);
+                rebuild = true;
+            } else {
+                Sleep(10);
+            }
+        } else if (!queued) {
+            drainFailures = 0;
+
+            if (ep.wake) WaitForSingleObject(ep.wake, 50);
             else Sleep(4);
         } else {
+            drainFailures = 0;
             InterlockedIncrement(&a->pkts);
-            while (queued--) {
+            while (queued-- && !rebuild) {
                 BYTE* data = nullptr;
                 UINT32 frames = 0;
                 DWORD flags = 0;
                 UINT64 devPos = 0, qpc = 0;
-                if (cap->GetBuffer(&data, &frames, &flags, &devPos, &qpc) != S_OK) break;
+                HRESULT hb = ep.cap->GetBuffer(&data, &frames, &flags, &devPos, &qpc);
+                if (hb != S_OK) {
+                    if (EndpointLost(hb) || ++drainFailures >= 3) {
+                        printf("  [source] %s (0x%08lx); reopening\n",
+                               PumpErrorName(hb), (unsigned long)hb);
+                        InterlockedExchange(&a->lastError, (LONG)hb);
+                        rebuild = true;
+                    }
+                    break;
+                }
                 UINT32 off = 0;
                 while (off < frames) {
-                    UINT32 n = MixPairs(data + (size_t)off * wfx->nBlockAlign, frames - off,
-                                        wfx->nChannels, wfx->nBlockAlign, flags, step,
+                    UINT32 n = MixPairs(data + (size_t)off * ep.wfx->nBlockAlign, frames - off,
+                                        ep.wfx->nChannels, ep.wfx->nBlockAlign, flags, ep.step,
                                         &rs, pairs);
                     if (!n) break;
 
@@ -1143,10 +1391,22 @@ static int SourceThread(void* raw)
                     }
                     off += n;
                 }
-                cap->ReleaseBuffer(frames);
+                ep.cap->ReleaseBuffer(frames);
             }
         }
-        DWORD now = GetTickCount();
+
+        if (rebuild) {
+
+            InterlockedExchange(&a->pumpState, kPumpReopening);
+            a->endpoint[0] = 0;
+            CloseEndpoint(&ep);
+            a->staged = 0;
+            rs = Resamp();
+            lastPoll = GetTickCount();
+            continue;
+        }
+
+        now = GetTickCount();
         if (now - lastStatus >= 2000) {
             lastStatus = now;
 
@@ -1171,19 +1431,12 @@ static int SourceThread(void* raw)
                 a->staleTicks = 0;
                 RefreshRings(a);
             }
-            printf("  [source] packets %ld  frames %ld  read-fail %ld  write-fail %ld  "
-                   "rings %d  placed %ld  gain %.1f dB%s\n", (long)a->pkts, (long)a->frames,
-                   (long)a->failRead, (long)a->failWrite, a->ringCount, (long)a->monoFrames,
-                   a->gainSet ? a->gainDb : 0.0f, a->swap ? "  swapped" : "");
+            PrintPumpStatus(a, "  [source]", false);
         }
     }
-    if (ac) ac->Stop();
-    if (cap) cap->Release();
-    if (ac) ac->Release();
-    if (dev) dev->Release();
-    if (en) en->Release();
-    if (wfx) CoTaskMemFree(wfx);
-    if (wake) CloseHandle(wake);
+    InterlockedExchange(&a->pumpState, kPumpStopped);
+    a->endpoint[0] = 0;
+    CloseEndpoint(&ep);
     CoUninitialize();
     return 0;
 }
@@ -1209,13 +1462,13 @@ struct AnchorSet {
 static bool FindAnchors(const Image& im, AnchorSet& a)
 {
     bool ok = true;
-    struct A { const char* what; const char* sig; size_t* out; };
+    struct A { const char* what; const char* sig; size_t* out; bool required; };
     A list[] = {
-        { "encoder create", kSigEncoderCreate, &a.create },
-        { "set_bitrate fn", kSigSetBitrate,    &a.bitrate },
-        { "dtx wrapper",    kSigDtx,           &a.dtx },
-        { "fec wrapper",    kSigFec,           &a.fec },
-        { "mono mixdown",   kSigMixdown,       &a.mixdown },
+        { "encoder create", kSigEncoderCreate, &a.create,   true  },
+        { "set_bitrate fn", kSigSetBitrate,    &a.bitrate,  true  },
+        { "dtx wrapper",    kSigDtx,           &a.dtx,       true  },
+        { "fec wrapper",    kSigFec,           &a.fec,       true  },
+        { "mono mixdown",   kSigMixdown,       &a.mixdown,   true  },
     };
     for (A& x : list) {
         std::vector<size_t> hits = FindAll(im.text, im.textSize, x.sig);
@@ -1223,7 +1476,7 @@ static bool FindAnchors(const Image& im, AnchorSet& a)
         if (found) *x.out = im.textRva + hits[0];
         printf("anchor %-16s %s\n", x.what,
                found ? "ok" : (hits.empty() ? "NOT FOUND" : "AMBIGUOUS"));
-        if (!found) ok = false;
+        if (!found && x.required) ok = false;
     }
     std::vector<size_t> fill = FindAll(im.text, im.textSize, kSigEncodeCallFill);
     std::vector<size_t> sil = FindAll(im.text, im.textSize, kSigEncodeCallSilence);
@@ -1251,7 +1504,8 @@ static bool ApplySite(const Target& t, const Image& im, Site& s, bool* changed)
     bool isPatch = live == s.patch;
 
     if (!isPatch && live.size() >= 6 && live[0] == 0xFF && live[1] == 0x25 &&
-        live[2] == 0 && live[3] == 0 && live[4] == 0 && live[5] == 0)
+        (live[2] == 0 && live[3] == 0 && live[4] == 0 && live[5] == 0 ||
+         live[2] == 0x90 && live[3] == 0x90 && live[4] == 0x90 && live[5] == 0x90))
         isPatch = true;
 
     if (!isPatch && live.size() == 6 && live[0] == 0xE8 && live[5] == 0x90)
@@ -1374,6 +1628,7 @@ static bool PrepareSites(const Image& im, const AnchorSet& a, RunState& rs)
         s.patch.resize(kCaptureDisplace);
         rs.sites.push_back(s);
     }
+
     return true;
 }
 
@@ -1547,6 +1802,7 @@ static bool PatchOne(const Image& im, const AnchorSet& a, DWORD pid,
     v.bandwidth = havePrev ? prev.bandwidth : kDefBandwidth;
     v.signal = havePrev ? prev.signal : kDefSignal;
     v.vbr = havePrev ? prev.vbr : kDefVbr;
+    v.reserved6C = 0u;
     if (!t.Write((uint64_t)cfg, &v, sizeof(v))) {
         printf("  config write failed\n");
         CloseHandle(t.proc);
@@ -1914,6 +2170,152 @@ struct SrcDev {
     bool render;
 };
 
+static bool ListDevices(std::vector<SrcDev>& out);
+
+static bool ClientCaptureName(const DWORD* pids, int pidCount, std::string& out,
+                              bool verbose)
+{
+    if (!pids || pidCount <= 0) return false;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en)
+        return false;
+    bool found = false;
+    std::string idle;
+    IMMDeviceCollection* col = nullptr;
+    if (SUCCEEDED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &col)) && col) {
+        UINT n = 0;
+        col->GetCount(&n);
+        for (UINT i = 0; i < n && !found; ++i) {
+            IMMDevice* dev = nullptr;
+            if (col->Item(i, &dev) != S_OK || !dev) continue;
+            IAudioSessionManager2* mgr = nullptr;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                                        nullptr, (void**)&mgr)) && mgr) {
+                IAudioSessionEnumerator* ses = nullptr;
+                if (SUCCEEDED(mgr->GetSessionEnumerator(&ses)) && ses) {
+                    int count = 0;
+                    ses->GetCount(&count);
+                    for (int s = 0; s < count && !found; ++s) {
+                        IAudioSessionControl* ctl = nullptr;
+                        if (ses->GetSession(s, &ctl) != S_OK || !ctl) continue;
+                        IAudioSessionControl2* ctl2 = nullptr;
+                        if (SUCCEEDED(ctl->QueryInterface(__uuidof(IAudioSessionControl2),
+                                                          (void**)&ctl2)) && ctl2) {
+                            DWORD pid = 0;
+                            AudioSessionState state = AudioSessionStateInactive;
+                            ctl2->GetProcessId(&pid);
+                            ctl2->GetState(&state);
+                            if (pid)
+                                for (int k = 0; k < pidCount; ++k)
+                                    if (pid == pids[k]) {
+                                        const std::string name = DeviceName(dev);
+
+                                        if (!name.empty() && state == AudioSessionStateActive) {
+                                            out = name;
+                                            found = true;
+                                            if (verbose)
+                                                printf("  [source] client capture session: "
+                                                       "pid %lu active on \"%s\"\n",
+                                                       (unsigned long)pid, name.c_str());
+                                        } else if (!name.empty() && idle.empty()) {
+                                            idle = name;
+                                        }
+                                        break;
+                                    }
+                            ctl2->Release();
+                        }
+                        ctl->Release();
+                    }
+                    ses->Release();
+                }
+                mgr->Release();
+            }
+            dev->Release();
+        }
+        col->Release();
+    }
+    en->Release();
+    CoUninitialize();
+    if (!found && !idle.empty()) {
+        out = idle;
+        found = true;
+        if (verbose)
+            printf("  [source] client capture session idle on \"%s\"\n", idle.c_str());
+    }
+    return found;
+}
+
+static void DumpSessions()
+{
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en) {
+        printf("MMDeviceEnumerator failed\n");
+        return;
+    }
+    IMMDeviceCollection* col = nullptr;
+    if (SUCCEEDED(en->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &col)) && col) {
+        UINT n = 0;
+        col->GetCount(&n);
+        for (UINT i = 0; i < n; ++i) {
+            IMMDevice* dev = nullptr;
+            if (col->Item(i, &dev) != S_OK || !dev) continue;
+            printf("capture \"%s\"\n", DeviceName(dev).c_str());
+            IAudioSessionManager2* mgr = nullptr;
+            if (SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL,
+                                        nullptr, (void**)&mgr)) && mgr) {
+                IAudioSessionEnumerator* ses = nullptr;
+                if (SUCCEEDED(mgr->GetSessionEnumerator(&ses)) && ses) {
+                    int count = 0;
+                    ses->GetCount(&count);
+                    if (!count) printf("  no sessions\n");
+                    for (int s = 0; s < count; ++s) {
+                        IAudioSessionControl* ctl = nullptr;
+                        if (ses->GetSession(s, &ctl) != S_OK || !ctl) continue;
+                        IAudioSessionControl2* ctl2 = nullptr;
+                        DWORD pid = 0;
+                        AudioSessionState st = AudioSessionStateInactive;
+                        if (SUCCEEDED(ctl->QueryInterface(__uuidof(IAudioSessionControl2),
+                                                          (void**)&ctl2)) && ctl2) {
+                            ctl2->GetProcessId(&pid);
+                            ctl2->GetState(&st);
+                            ctl2->Release();
+                        }
+                        printf("  pid %-6lu %s\n", (unsigned long)pid,
+                               st == AudioSessionStateActive ? "active" :
+                               st == AudioSessionStateInactive ? "inactive" : "expired");
+                        ctl->Release();
+                    }
+                    ses->Release();
+                }
+                mgr->Release();
+            }
+            dev->Release();
+        }
+        col->Release();
+    }
+    en->Release();
+}
+
+static const char* AutoSourceName(const DWORD* pids, int pidCount)
+{
+    static std::string chosen;
+    if (ClientCaptureName(pids, pidCount, chosen, true)) return chosen.c_str();
+    std::vector<SrcDev> devs;
+    if (ListDevices(devs)) {
+        for (const SrcDev& d : devs) {
+            if (!d.render && d.name.find("CABLE Output") != std::string::npos) {
+                chosen = d.name;
+                return chosen.c_str();
+            }
+        }
+    }
+    chosen = "default";
+    return chosen.c_str();
+}
+
 static bool ListDevices(std::vector<SrcDev>& out)
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -2069,6 +2471,25 @@ static void ApplyQuality(const std::vector<ConsoleTarget>& targets, const char* 
     }
 }
 
+static void ApplyLiveOnly(const std::vector<ConsoleTarget>& targets, const char* shown,
+                          uint32_t request, int value)
+{
+    for (const ConsoleTarget& t : targets) {
+        DynamicConfig v;
+        if (!CfgRead(t.proc, t.cfg, &v)) continue;
+        if (!v.encoder || !v.ctl) {
+            printf("  pid %lu: no live encoder yet (join voice first)\n",
+                   (unsigned long)t.pid);
+            continue;
+        }
+        int r = SendLiveCtl(t.proc, v.ctl, v.encoder, request, value);
+        v.ctlResult = r;
+        CfgWrite(t.proc, t.cfg, &v);
+        printf("  pid %lu: %s, live encoder %s (%d)\n", (unsigned long)t.pid, shown,
+               r == 0 ? "ok" : "refused", r);
+    }
+}
+
 static const char* BandwidthName(int v)
 {
     if (v == kValBandwidthNarrow) return "narrow";
@@ -2111,17 +2532,24 @@ static void PrintConsoleHelp()
            "                   ceiling in kHz (4/6/8/12/20) or by name\n"
            "  signal auto|voice|music         what the encoder tunes its model for\n"
            "  vbr on|off       variable bitrate\n"
-           "  status           pan/gain/quality/bitrate per process + encoder counters\n"
+           "  loss <0..100>    packet-loss hint, percent (live encoder only)\n"
+           "  reset            OPUS_RESET_STATE on the live encoder\n"
+           "  devices          list capture and render endpoints\n"
+           "  device <name>    point the pump at another endpoint (substring or\n"
+           "                   \"default\"); also stops following the client input\n"
+           "  follow on|off    follow the client's input device as it changes\n"
+           "  status           pan/gain/quality/bitrate per process, plus the pump\n"
            "  help             this text\n"
            "  quit             leave the console (the client keeps the patch)\n");
 }
 
-static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt)
+static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt,
+                        SourceArgs* pump)
 {
     char line[512];
     for (;;) {
         if (prompt) {
-            printf("xoresc> ");
+            printf("Xores> ");
             fflush(stdout);
         }
         if (!fgets(line, sizeof(line), stdin)) {
@@ -2183,6 +2611,50 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt)
             }
             ApplyQuality(targets, "bandwidth set", &DynamicConfig::bandwidth,
                          kCtlSetMaxBandwidth, bw);
+        } else if (!strcmp(cmd, "devices")) {
+            if (!pump) { printf("no pump this run (--no-source)\n"); continue; }
+            std::vector<SrcDev> devs;
+            if (!ListDevices(devs)) { printf("endpoint enumeration failed\n"); continue; }
+            printf("capture devices:\n");
+            for (const SrcDev& d : devs)
+                if (!d.render)
+                    printf("  %s%s\n", d.name.c_str(),
+                           pump->deviceSub && !strncmp(pump->deviceSub, d.name.c_str(),
+                                                       strlen(pump->deviceSub))
+                               ? "   <- pump" : "");
+            if (!pump->deviceSub) printf("  (default endpoint)   <- pump\n");
+            printf("render devices (use with --loopback):\n");
+            for (const SrcDev& d : devs)
+                if (d.render) printf("  %s\n", d.name.c_str());
+        } else if (!strcmp(cmd, "device")) {
+            if (!pump) { printf("no pump this run (--no-source)\n"); continue; }
+
+            const char* rest = line;
+            while (*rest && *rest != ' ' && *rest != '\t') ++rest;
+            while (*rest == ' ' || *rest == '\t') ++rest;
+            size_t n = strlen(rest);
+            while (n && (rest[n - 1] == '\n' || rest[n - 1] == '\r' || rest[n - 1] == ' ')) --n;
+            if (!n) { printf("device <name substring or \"default\">\n"); continue; }
+            char name[64];
+            if (n > sizeof(name) - 1) n = sizeof(name) - 1;
+            memcpy(name, rest, n);
+            name[n] = 0;
+            pump->SetDevice(name);
+            pump->followClient = 0;
+            printf("device -> %s\n", name);
+        } else if (!strcmp(cmd, "follow")) {
+            if (!pump) { printf("no pump this run (--no-source)\n"); continue; }
+            const bool on = !_stricmp(arg, "on") || !_stricmp(arg, "1");
+            const bool off = !_stricmp(arg, "off") || !_stricmp(arg, "0");
+            if (!on && !off) {
+                printf("follow %s\n", pump->followClient ? "on" : "off");
+                continue;
+            }
+            pump->followClient = on ? 1 : 0;
+            printf("follow %s%s\n", on ? "on" : "off",
+                   on ? ": pump moves with the client's input device" : "");
+        } else if (!strcmp(cmd, "sessions")) {
+            DumpSessions();
         } else if (!strcmp(cmd, "signal")) {
             int sig = 0;
             if (!_stricmp(arg, "music")) sig = kValSignalMusic;
@@ -2195,6 +2667,13 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt)
             bool off = !strcmp(arg, "off") || !strcmp(arg, "0") || !strcmp(arg, "false");
             if (!on && !off) { printf("vbr on|off\n"); continue; }
             ApplyQuality(targets, "vbr set", &DynamicConfig::vbr, kCtlSetVbr, on ? 1 : 0);
+        } else if (!strcmp(cmd, "loss")) {
+            if (!arg[0]) { printf("loss <0..100>: packet-loss hint in percent\n"); continue; }
+            int pct = atoi(arg);
+            if (pct < 0 || pct > 100) { printf("loss must be 0..100\n"); continue; }
+            ApplyLiveOnly(targets, "loss hint set", kCtlSetPacketLoss, pct);
+        } else if (!strcmp(cmd, "reset")) {
+            ApplyLiveOnly(targets, "encoder reset", kCtlResetState, 0);
         } else if (!strcmp(cmd, "status")) {
             for (const ConsoleTarget& t : targets) {
                 DynamicConfig v;
@@ -2224,6 +2703,7 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt)
                        (unsigned long long)calls, (unsigned long long)sent,
                        (unsigned long long)hold, v.ctlResult);
             }
+            if (pump) PrintPumpStatus(pump, "  pump:", true);
         } else {
             printf("unknown command '%s', try help\n", cmd);
         }
@@ -2233,7 +2713,8 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt)
 int main(int argc, char** argv)
 {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    printf("Xoresc - Rust\n\n");
+    SetConsoleTitleA("Xores - Rust | Noxious");
+    printf("Xores - Rust\n\n");
 
     int bitrateKbps = kDefaultBitrateKbps;
     bool revertOnly = false;
@@ -2242,6 +2723,8 @@ int main(int argc, char** argv)
     bool listDevices = false;
     bool debugMode = false;
     const char* sourceName = nullptr;
+    bool sourceExplicit = false;
+    bool noSource = false;
     bool sourceLoopback = false;
     int panPct = 0;
     float gainDb = 0.0f;
@@ -2249,7 +2732,7 @@ int main(int argc, char** argv)
     bool swapLanes = false;
     for (int i = 1; i < argc; ++i) {
         if (!_stricmp(argv[i], "--help") || !_stricmp(argv[i], "-h")) {
-            printf("usage: Xoresc.exe [options]\n"
+            printf("usage: Xores.exe [options]\n"
                    "\n"
                    "patching (always available):\n"
                    "  --pan <-100..100>   balance law for a mono source / the fallback\n"
@@ -2258,10 +2741,19 @@ int main(int argc, char** argv)
                    "  --bitrate <1..1024> starting bitrate in kbps (default %d)\n"
                    "  --revert            restore the stock bytes in every patched process\n"
                    "\n"
+                   "stereo source (on by default):\n"
+                   "  a plain run pumps the endpoint the client itself records from\n"
+                   "  (its capture session names it), and follows that input as it\n"
+                   "  changes; without a live session it prefers CABLE Output, then\n"
+                   "  the system default capture device\n"
+                   "  --source <dev>      pump this endpoint's real L/R into the ring\n"
+                   "                      (a name substring, or \"default\")\n"
+                   "  --no-source         no pump: the cave mirrors the client's own mono\n"
+                   "                      frame (no real L/R, no stereo)\n"
+                   "\n"
                    "diagnostics (need --debug-mode):\n"
-                   "  --debug-mode        unlocks the flags below\n"
-                   "  --source <dev>      pump an endpoint's real L/R into the ring;\n"
-                   "                      \"default\" = system default device\n"
+                   "  --debug-mode        unlocks the flags below, and keeps the pump\n"
+                   "                      status block on its every-2 s beat\n"
                    "  --loopback          with --source: capture what the default render\n"
                    "                      device plays instead of an input\n"
                    "  --list-devices      enumerate render/capture endpoints\n"
@@ -2271,14 +2763,15 @@ int main(int argc, char** argv)
                    "after patching a console opens: gain <dB>, pan <-100..100>, swap on|off,\n"
                    "bitrate <kbps>, width <0..2>, complexity <0..10>,\n"
                    "bandwidth narrow|medium|wide|superwide|fullband, signal auto|voice|music,\n"
-                   "vbr on|off, status, help, quit.\n"
+                   "vbr on|off, devices, device <name>, follow on|off,\n"
+                   "status, help, quit.\n"
                    "\n"
                    "exit code: 0 ok, 1 failure, 2 usage\n",
                    kDefaultBitrateKbps);
             return 0;
         } else if (!_stricmp(argv[i], "--debug-mode")) {
             debugMode = true;
-        } else if ((!_stricmp(argv[i], "--source") || !_stricmp(argv[i], "--loopback") ||
+        } else if ((!_stricmp(argv[i], "--loopback") ||
                     !_stricmp(argv[i], "--list-devices") || !_stricmp(argv[i], "--list") ||
                     !_stricmp(argv[i], "--stats")) && !debugMode) {
             printf("%s needs --debug-mode\n", argv[i]);
@@ -2319,6 +2812,9 @@ int main(int argc, char** argv)
                 return 2;
             }
             sourceName = argv[++i];
+            sourceExplicit = true;
+        } else if (!_stricmp(argv[i], "--no-source")) {
+            noSource = true;
         } else if (!_stricmp(argv[i], "--loopback")) {
             sourceLoopback = true;
         } else {
@@ -2367,6 +2863,15 @@ int main(int argc, char** argv)
         return 1;
     }
 
+    if (!sourceName && !noSource && !listDevices && !listOnly && !statsMode && !revertOnly) {
+        DWORD pids[8];
+        int np = 0;
+        for (const Proc& p : procs)
+            if (np < 8) pids[np++] = p.pid;
+        sourceName = AutoSourceName(pids, np);
+        printf("source:  %s (the input the client is on)\n", sourceName);
+    }
+
     ModuleInfo first;
     FindModule(procs[0].pid, "discord_media_core.dll", &first);
     if (first.path.empty()) {
@@ -2397,10 +2902,21 @@ int main(int argc, char** argv)
     }
 
     SourceArgs sa = {};
+    sa.debug = debugMode;
+    sa.printedState = -1;
     HANDLE pumpThread = nullptr;
     if (ok && !listOnly && !revertOnly && !statsMode && sourceName) {
 
         sa.deviceSub = _stricmp(sourceName, "default") ? sourceName : nullptr;
+
+        strncpy(sa.deviceName, _stricmp(sourceName, "default") ? sourceName
+                              : "default", sizeof(sa.deviceName) - 1);
+        sa.deviceName[sizeof(sa.deviceName) - 1] = 0;
+
+        sa.followClient = sourceExplicit ? 0 : 1;
+        sa.clientPidCount = 0;
+        for (const Proc& p : procs)
+            if (sa.clientPidCount < 8) sa.clientPids[sa.clientPidCount++] = p.pid;
         sa.loopback = sourceLoopback;
         sa.panSet = panSet;
         sa.gainSet = gainSet;
@@ -2428,8 +2944,14 @@ int main(int argc, char** argv)
                    (unsigned long long)sa.ring[sa.ringCount - 1].cfg);
         }
         if (!sa.ringCount) {
-            printf("  [source] no live ring in any patched process; patch again\n");
-            ok = false;
+
+            if (sourceExplicit) {
+                printf("  [source] no live ring in any patched process; patch again\n");
+                ok = false;
+            } else {
+                printf("  [source] no live ring yet, so no pump this run\n"
+                       "  [source] join voice, then run again for real L/R\n");
+            }
         } else {
             sa.run = 1;
             pumpThread = CreateThread(nullptr, 0, (LPTHREAD_START_ROUTINE)SourceThread,
@@ -2465,10 +2987,14 @@ int main(int argc, char** argv)
             printf("\nbitrate: %d kbps  channels: 2  pan: %+d  gain: %+.1f dB\n",
                    bitrateKbps, bal.panPct, bal.gainDb);
             if (tty) PrintConsoleHelp();
-            ConsoleLoop(targets, tty);
+            ConsoleLoop(targets, tty, pumpThread ? &sa : nullptr);
         }
         for (ConsoleTarget& t : targets) CloseHandle(t.proc);
-        if (pumpThread) WaitForSingleObject(pumpThread, INFINITE);
+        if (pumpThread) {
+
+            sa.run = 0;
+            WaitForSingleObject(pumpThread, 5000);
+        }
         else if (!tty) printf("\nrejoin the voice channel (or restart the client) so a "
                               "stereo encoder is built with the patch in place\n");
     }
