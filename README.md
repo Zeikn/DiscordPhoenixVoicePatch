@@ -1,6 +1,6 @@
 # Xores — Discord voice patcher for 2.0.101497 (rust media engine)
 
-`ex-patcher/Xores.cpp` → `ex-patcher/Xores.exe`. Attach, patch, (optionally) pump:
+`Xores.cpp` → `Xores.exe`. Attach, patch, (optionally) pump:
 it targets the running `DiscordDevelopment.exe` processes, rewires the Opus codec
 stack inside `discord_media_core.dll` for real stereo voice, optionally feeds the
 encoder a real stereo source, and then stays open as a live console. The same
@@ -467,8 +467,6 @@ Nothing is typed in. For each decoder:
   after Discord restarts (decoder addresses change).
 - The packet capture costs some CPU in proportion to network traffic, and the
   checker raises the system timer resolution to 1 ms while it runs.
-- The standalone `ex-patcher/xdbtap.cpp` is the earlier single-purpose version of the
-  same tool; it is not part of this build and is kept as it was.
 
 ## Memory layout in the target
 
