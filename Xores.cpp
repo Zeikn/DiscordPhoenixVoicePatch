@@ -18,6 +18,18 @@
 #include <audioclient.h>
 #include <audiopolicy.h>
 
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mstcpip.h>
+#include <mmsystem.h>
+#include <wchar.h>
+#include <algorithm>
+#include <deque>
+#include <initializer_list>
+#include <map>
+#include <mutex>
+#include <thread>
+
 struct DynamicConfig {
     int bitrate;
     float width;
@@ -46,6 +58,7 @@ struct DynamicConfig {
     int vbr;
 
     uint32_t reserved[6];
+    int pacingPps;
 };
 
 static_assert(offsetof(DynamicConfig, gainL) == 0x08, "cfg layout");
@@ -55,16 +68,16 @@ static_assert(offsetof(DynamicConfig, encoder) == 0x48, "cfg layout");
 static_assert(offsetof(DynamicConfig, reserved6C) == 0x6C, "cfg layout");
 static_assert(offsetof(DynamicConfig, handle) == 0x50, "cfg layout");
 static_assert(offsetof(DynamicConfig, ctlResult) == 0x68, "cfg layout");
-static_assert(sizeof(DynamicConfig) == 0x98, "cfg size");
 static_assert(offsetof(DynamicConfig, complexity) == 0x70, "cfg layout");
 static_assert(offsetof(DynamicConfig, vbr) == 0x7C, "cfg layout");
-static_assert(sizeof(DynamicConfig) == 0x98, "cfg size");
+static_assert(offsetof(DynamicConfig, pacingPps) == 0x98, "cfg layout");
+static_assert(sizeof(DynamicConfig) == 0xA0, "cfg size");
 static const uint32_t kCfgVersionMin = 3;
 
 static_assert(offsetof(DynamicConfig, vbr) < 128, "cfg ctl offsets fit a disp8");
 
 static const uint32_t kCfgMagic = 0x31474658;
-static const uint32_t kCfgVersion = 5;
+static const uint32_t kCfgVersion = 6;
 
 static const uint32_t kCtlSetBitrate     = 4002;
 static const uint32_t kCtlSetMaxBandwidth = 4004;
@@ -154,6 +167,20 @@ static const char* kSigFec =
 
 static const char* kSigMixdown =
     "66 83 BD 38 21 00 00 01 48 8B 8D 88 21 00 00 77 1B";
+
+static const char* kSigSilenceGuard =
+    "0F 2F C8 76 08 0F 2E C0 49 8B DC 7B 3C";
+static const int kOffSilenceGuardJbe = 3;
+
+static bool gKeepSilenceGuard = false;
+
+static const char* kSigAgcLimiter =
+    "C7 84 24 C0 00 00 00 03 00 09 00 C6 84 24 C4 00 00 00 01";
+static const int kOffAgcLimiterImm = 18;
+
+static bool gKeepLimiter = false;
+
+static bool gKeepBwe = false;
 
 static const char* kSigEncodeCallFill =
     "48 89 44 24 20 48 C7 44 24 28 A0 0F 00 00 48 8D 8D 10 20 00 00 "
@@ -777,11 +804,17 @@ struct RingTarget {
     uint64_t cfg;
     float gainL = 1.0f;
     float gainR = 1.0f;
+    float width = 1.0f;
     bool swap = false;
 };
 
 static bool ClientCaptureName(const DWORD* pids, int pidCount, std::string& out,
                               bool verbose = false);
+
+struct Biquad {
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+    double z1[2] = { 0.0, 0.0 }, z2[2] = { 0.0, 0.0 };
+};
 
 struct SourceArgs {
     const char* deviceSub;
@@ -796,6 +829,14 @@ struct SourceArgs {
     float gainDb;
     float lin;
     bool swap;
+
+    float hpHz;
+    float presenceDb;
+    int pacingPps;
+    volatile LONG filtSeq;
+    LONG filtApplied;
+    int chainLen;
+    Biquad chain[4];
     int staleTicks;
 
     volatile LONG pumpState;
@@ -860,7 +901,8 @@ static bool SourceIsMono(SourceArgs* a, const float* interleaved, uint32_t pairs
     return a->monoRuns >= kMonoRunsFrames;
 }
 
-static bool ReadBalance(HANDLE proc, uint64_t cfg, float* gainL, float* gainR, bool* swap)
+static bool ReadBalance(HANDLE proc, uint64_t cfg, float* gainL, float* gainR, bool* swap,
+                        float* width)
 {
     if (!cfg) return false;
     DynamicConfig b = {};
@@ -871,16 +913,68 @@ static bool ReadBalance(HANDLE proc, uint64_t cfg, float* gainL, float* gainR, b
     *gainL = b.gainL;
     *gainR = b.gainR;
     *swap = b.swap != 0;
+    *width = b.width;
     return true;
 }
 
-static inline float SoftClip(float x)
+static const double kEqPi = 3.14159265358979323846;
+static const double kEqRate = 48000.0;
+
+static void BiquadSet(Biquad& f, double b0, double b1, double b2,
+                      double a0, double a1, double a2)
 {
-    const float kKnee = 0.8f;
-    float ax = fabsf(x);
-    if (ax <= kKnee) return x;
-    float y = kKnee + (1.0f - kKnee) * tanhf((ax - kKnee) / (1.0f - kKnee));
-    return x < 0.0f ? -y : y;
+    f.b0 = b0 / a0; f.b1 = b1 / a0; f.b2 = b2 / a0;
+    f.a1 = a1 / a0; f.a2 = a2 / a0;
+}
+
+static void MakeHighpass(Biquad& f, double fc)
+{
+    const double q = 0.70710678118;
+    double w = 2.0 * kEqPi * fc / kEqRate;
+    double c = cos(w), al = sin(w) / (2.0 * q);
+    BiquadSet(f, (1.0 + c) / 2.0, -(1.0 + c), (1.0 + c) / 2.0, 1.0 + al, -2.0 * c, 1.0 - al);
+}
+
+static void MakePeak(Biquad& f, double fc, double q, double dB)
+{
+    double A = pow(10.0, dB / 40.0);
+    double w = 2.0 * kEqPi * fc / kEqRate;
+    double c = cos(w), al = sin(w) / (2.0 * q);
+    BiquadSet(f, 1.0 + al * A, -2.0 * c, 1.0 - al * A, 1.0 + al / A, -2.0 * c, 1.0 - al / A);
+}
+
+static void RebuildChain(SourceArgs* a)
+{
+    const double hp = a->hpHz, pres = a->presenceDb;
+    int n = 0;
+    if (hp > 0.0) MakeHighpass(a->chain[n++], hp);
+    if (pres > 0.0) {
+        MakePeak(a->chain[n++], 300.0, 1.0, -3.0);
+        MakePeak(a->chain[n++], 3500.0, 0.9, pres);
+        if (n < 4) MakePeak(a->chain[n++], 10000.0, 0.7, pres * 0.5);
+    }
+    a->chainLen = n;
+    for (int s = 0; s < n; ++s) {
+        a->chain[s].z1[0] = a->chain[s].z1[1] = 0.0;
+        a->chain[s].z2[0] = a->chain[s].z2[1] = 0.0;
+    }
+}
+
+static void RunChain(SourceArgs* a, const float* in, float* out, uint32_t pairs)
+{
+    for (uint32_t k = 0; k < pairs; ++k) {
+        for (int c = 0; c < 2; ++c) {
+            double x = in[2 * k + c];
+            for (int s = 0; s < a->chainLen; ++s) {
+                Biquad& f = a->chain[s];
+                double y = f.b0 * x + f.z1[c];
+                f.z1[c] = f.b1 * x - f.a1 * y + f.z2[c];
+                f.z2[c] = f.b2 * x - f.a2 * y;
+                x = y;
+            }
+            out[2 * k + c] = (float)x;
+        }
+    }
 }
 
 static void PublishRing(SourceArgs* a, const float* interleaved, uint32_t pairs)
@@ -889,31 +983,46 @@ static void PublishRing(SourceArgs* a, const float* interleaved, uint32_t pairs)
     uint32_t pad = kFrameSamplesMono - pairs;
     static const uint8_t kZero[256] = {};
     float derived[kFrameSamplesMono * 2];
+    float shaped[kFrameSamplesMono * 2];
     bool rightLane = false;
     const bool mono = SourceIsMono(a, interleaved, pairs, &rightLane);
+
+    const LONG seq = a->filtSeq;
+    if (seq != a->filtApplied) {
+        a->filtApplied = seq;
+        RebuildChain(a);
+    }
+
+    const float* in = interleaved;
+    if (a->chainLen > 0 && pairs) {
+        RunChain(a, interleaved, shaped, pairs);
+        in = shaped;
+    }
     for (int i = 0; i < a->ringCount; ++i) {
         HANDLE proc = a->ring[i].proc;
         uint64_t ring = a->ring[i].scratch;
 
         float gl = a->ring[i].gainL, gr = a->ring[i].gainR;
         bool swap = a->ring[i].swap;
-        float rl = 0.0f, rr = 0.0f;
+        float wd = a->ring[i].width;
+        float rl = 0.0f, rr = 0.0f, rw = 1.0f;
         bool rs = false;
-        if (ReadBalance(proc, a->ring[i].cfg, &rl, &rr, &rs)) {
+        if (ReadBalance(proc, a->ring[i].cfg, &rl, &rr, &rs, &rw)) {
             gl = rl;
             gr = rr;
             swap = rs;
+            wd = rw;
             a->ring[i].gainL = gl;
             a->ring[i].gainR = gr;
             a->ring[i].swap = swap;
+            a->ring[i].width = wd;
         }
 
         const bool place = mono && gl != gr;
-        const float* src = interleaved;
-        if (place || swap || gl != 1.0f || gr != 1.0f) {
-            const bool protect = gl > 1.0f || gr > 1.0f;
+        const float* src = in;
+        if (place || swap || wd != 1.0f || gl != 1.0f || gr != 1.0f || a->chainLen > 0) {
             for (uint32_t k = 0; k < pairs; ++k) {
-                float l = interleaved[2 * k], r = interleaved[2 * k + 1];
+                float l = in[2 * k], r = in[2 * k + 1];
                 if (place) {
                     float v = rightLane ? r : l;
                     l = v;
@@ -923,10 +1032,16 @@ static void PublishRing(SourceArgs* a, const float* interleaved, uint32_t pairs)
                     l = r;
                     r = t;
                 }
+
+                if (wd != 1.0f) {
+                    float m = (l + r) * 0.5f, s = (l - r) * 0.5f * wd;
+                    l = m + s;
+                    r = m - s;
+                }
                 l *= gl;
                 r *= gr;
-                derived[2 * k] = protect ? SoftClip(l) : l;
-                derived[2 * k + 1] = protect ? SoftClip(r) : r;
+                derived[2 * k] = l;
+                derived[2 * k + 1] = r;
             }
             src = derived;
         }
@@ -1455,7 +1570,7 @@ static bool FitsRel32(uint64_t from, uint64_t to)
 }
 
 struct AnchorSet {
-    size_t create = 0, bitrate = 0, dtx = 0, fec = 0, mixdown = 0;
+    size_t create = 0, bitrate = 0, dtx = 0, fec = 0, mixdown = 0, guard = 0, limiter = 0;
     std::vector<size_t> calls;
 };
 
@@ -1478,6 +1593,15 @@ static bool FindAnchors(const Image& im, AnchorSet& a)
                found ? "ok" : (hits.empty() ? "NOT FOUND" : "AMBIGUOUS"));
         if (!found && x.required) ok = false;
     }
+
+    std::vector<size_t> guard = FindAll(im.text, im.textSize, kSigSilenceGuard);
+    a.guard = guard.size() == 1 ? im.textRva + guard[0] + kOffSilenceGuardJbe : 0;
+    printf("anchor %-16s %s\n", "silence guard",
+           a.guard ? "ok" : "not found (skipped)");
+    std::vector<size_t> lim = FindAll(im.text, im.textSize, kSigAgcLimiter);
+    a.limiter = lim.size() == 1 ? im.textRva + lim[0] + kOffAgcLimiterImm : 0;
+    printf("anchor %-16s %s\n", "agc limiter",
+           a.limiter ? "ok" : "not found (skipped)");
     std::vector<size_t> fill = FindAll(im.text, im.textSize, kSigEncodeCallFill);
     std::vector<size_t> sil = FindAll(im.text, im.textSize, kSigEncodeCallSilence);
     a.calls.clear();
@@ -1562,6 +1686,30 @@ struct RunState {
     uint32_t caveRva = 0;
 };
 
+static void AddTextSite(const Image& im, RunState& rs, const char* name,
+                        const char* oldText, const char* newText)
+{
+    const size_t n = strlen(oldText);
+    if (strlen(newText) != n) return;
+    const uint8_t* base = im.data.data();
+    const size_t size = im.data.size();
+    size_t found = 0;
+    int count = 0;
+    for (size_t i = 0; i + n <= size; ++i) {
+        if (base[i] != (uint8_t)oldText[0] || memcmp(base + i, oldText, n)) continue;
+        if (++count == 1) found = i; else break;
+    }
+    if (count != 1) return;
+    const uint32_t rva = im.RvaOf(found, n);
+    if (!rva) return;
+    Site s;
+    s.name = name;
+    s.rva = rva;
+    s.orig.assign(oldText, oldText + n);
+    s.patch.assign(newText, newText + n);
+    rs.sites.push_back(s);
+}
+
 static bool PrepareSites(const Image& im, const AnchorSet& a, RunState& rs)
 {
     auto add = [&](const char* name, size_t rva, const char* orig, const char* patch) {
@@ -1629,6 +1777,50 @@ static bool PrepareSites(const Image& im, const AnchorSet& a, RunState& rs)
         rs.sites.push_back(s);
     }
 
+    if (a.guard && !gKeepSilenceGuard) {
+        Site s;
+        s.name = "silence guard";
+        s.rva = (uint32_t)a.guard;
+        const uint8_t* p = im.At(s.rva, 2);
+        if (!p) return false;
+        s.orig.assign(p, p + 2);
+        s.patch = Hex("EB 00");
+        rs.sites.push_back(s);
+    }
+
+    if (a.limiter && !gKeepLimiter) {
+        Site s;
+        s.name = "agc limiter";
+        s.rva = (uint32_t)a.limiter;
+        const uint8_t* p = im.At(s.rva, 1);
+        if (!p) return false;
+        s.orig.assign(p, p + 1);
+        s.patch = Hex("00");
+        rs.sites.push_back(s);
+    }
+
+    if (!gKeepBwe) {
+
+        AddTextSite(im, rs, "bwe rtt limit",
+                    "MaxRttLimit/limit:1500ms,floor:100kbps/",
+                    "MaxRttLimit/limit:9999ms,floor:900kbps/");
+
+        AddTextSite(im, rs, "bwe loss ramp",
+                    "BwRampupUpperBoundFactor:1.5/",
+                    "BwRampupUpperBoundFactor:3.0/");
+
+        AddTextSite(im, rs, "bwe probe step",
+                    "ExponentialProbing/step_size:3/",
+                    "ExponentialProbing/step_size:6/");
+        AddTextSite(im, rs, "bwe probe first",
+                    "InitialProbing/p1:6,p2:0/",
+                    "InitialProbing/p1:9,p2:0/");
+
+        AddTextSite(im, rs, "bwe alr growth",
+                    "WebRTC-DontIncreaseDelayBasedBweInAlr/Enabled/",
+                    "WebRTC-DontIncreaseDelayBasedBweInAlx/Enabled/");
+    }
+
     return true;
 }
 
@@ -1690,7 +1882,7 @@ static bool ReadExistingConfig(const Target& t, DynamicConfig* out,
 }
 
 static bool PatchOne(const Image& im, const AnchorSet& a, DWORD pid,
-                     int bitrateKbps, const Balance& bal, bool revertOnly)
+                     int bitrateKbps, const Balance& bal, int pacingPps, bool revertOnly)
 {
     ModuleInfo mi;
     if (!FindModule(pid, "discord_media_core.dll", &mi)) {
@@ -1803,6 +1995,7 @@ static bool PatchOne(const Image& im, const AnchorSet& a, DWORD pid,
     v.signal = havePrev ? prev.signal : kDefSignal;
     v.vbr = havePrev ? prev.vbr : kDefVbr;
     v.reserved6C = 0u;
+    v.pacingPps = havePrev ? prev.pacingPps : pacingPps;
     if (!t.Write((uint64_t)cfg, &v, sizeof(v))) {
         printf("  config write failed\n");
         CloseHandle(t.proc);
@@ -2358,6 +2551,1570 @@ static bool ListDevices(std::vector<SrcDev>& out)
 
 #ifndef XCON_CAVES_ONLY
 
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "winmm.lib")
+
+namespace xdb {
+
+static const uint32_t kEntryRva = 0x2c2e530;
+static const uint8_t kPrologue[17] = {
+    0x40, 0x55,
+    0x41, 0x54,
+    0x41, 0x55,
+    0x41, 0x56,
+    0x41, 0x57,
+    0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00
+};
+static const size_t kPatchLen = 13;
+
+static const uint32_t kCounterOff = 0x0;
+static const uint32_t kRingOff    = 0x100;
+static const uint32_t kRingSlots  = 256;
+static const uint32_t kSlotBytes  = 64;
+static const uint32_t kCodeOff    = 0x8000;
+static const uint32_t kPcmOff     = 0x10000;
+static const uint32_t kPcmSlot    = 0x4000;
+static const uint32_t kPcmMaxFloats = 0x1000;
+static const SIZE_T kAllocSize    = kPcmOff + (SIZE_T)kRingSlots * kPcmSlot;
+
+struct Slot {
+    uint64_t st;
+    uint64_t pcm;
+    uint64_t frame;
+    uint64_t len;
+    uint64_t ret;
+    uint8_t ready;
+    uint8_t pad[7];
+};
+
+struct Tap {
+    DWORD pid = 0;
+    HANDLE proc = nullptr;
+    uint8_t* base = nullptr;
+    uint8_t* cave = nullptr;
+    uint8_t orig[kPatchLen] = {};
+    uint32_t lastSeq = 0;
+    DWORD stuckAt = 0;
+    bool patched = false;
+    uint64_t skipped = 0;
+};
+
+static volatile LONG gRun = 1;
+
+struct Emit {
+    std::vector<uint8_t> c;
+    void u8(uint8_t v) { c.push_back(v); }
+    void u32(uint32_t v) { for (int i = 0; i < 4; ++i) c.push_back(uint8_t(v >> (8 * i))); }
+    void u64(uint64_t v) { for (int i = 0; i < 8; ++i) c.push_back(uint8_t(v >> (8 * i))); }
+    void bytes(std::initializer_list<uint8_t> b) { for (uint8_t x : b) c.push_back(x); }
+};
+
+static std::vector<uint8_t> BuildEntryCave(uint64_t recBase, uint64_t postAddr, uint64_t backAddr)
+{
+    Emit e;
+    e.bytes({0x65, 0x8B, 0x04, 0x25, 0x48, 0x00, 0x00, 0x00});
+    e.bytes({0x83, 0xE0, 0x3F});
+    e.bytes({0xC1, 0xE0, 0x07});
+    e.bytes({0x49, 0xBA}); e.u64(recBase);
+    e.bytes({0x49, 0x01, 0xC2});
+    e.bytes({0x4C, 0x8B, 0x1C, 0x24});
+    e.bytes({0x4D, 0x89, 0x1A});
+    e.bytes({0x49, 0x89, 0x4A, 0x08});
+    e.bytes({0x4D, 0x89, 0x4A, 0x10});
+    e.bytes({0x4C, 0x8B, 0x5C, 0x24, 0x28});
+    e.bytes({0x4D, 0x89, 0x5A, 0x18});
+    e.bytes({0x4D, 0x89, 0x42, 0x20});
+    e.bytes({0x49, 0xBB}); e.u64(postAddr);
+    e.bytes({0x4C, 0x89, 0x1C, 0x24});
+
+    e.bytes({0x40, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57});
+    e.bytes({0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00, 0x00});
+    e.bytes({0x49, 0xBB}); e.u64(backAddr);
+    e.bytes({0x41, 0xFF, 0xE3});
+    return e.c;
+}
+
+static std::vector<uint8_t> BuildReturnCave(uint64_t counterAddr, uint64_t ringAddr, uint64_t recBase)
+{
+    Emit e;
+    e.bytes({0x65, 0x8B, 0x14, 0x25, 0x48, 0x00, 0x00, 0x00});
+    e.bytes({0x83, 0xE2, 0x3F});
+    e.bytes({0xC1, 0xE2, 0x07});
+    e.bytes({0x49, 0xBA}); e.u64(recBase);
+    e.bytes({0x49, 0x01, 0xD2});
+    e.bytes({0x49, 0xBB}); e.u64(counterAddr);
+    e.bytes({0x41, 0x8B, 0x0B});
+    e.bytes({0x83, 0xC1, 0x01});
+    e.bytes({0x41, 0x89, 0x0B});
+    e.bytes({0x81, 0xE1}); e.u32(kRingSlots - 1);
+    e.bytes({0x48, 0xC1, 0xE1, 0x06});
+    e.bytes({0x48, 0xBA}); e.u64(ringAddr);
+    e.bytes({0x48, 0x01, 0xCA});
+    e.bytes({0x49, 0x8B, 0x4A, 0x08});
+    e.bytes({0x48, 0x89, 0x0A});
+    e.bytes({0x49, 0x8B, 0x4A, 0x10});
+    e.bytes({0x48, 0x89, 0x4A, 0x08});
+    e.bytes({0x49, 0x8B, 0x4A, 0x18});
+    e.bytes({0x48, 0x89, 0x4A, 0x10});
+    e.bytes({0x49, 0x8B, 0x4A, 0x20});
+    e.bytes({0x48, 0x89, 0x4A, 0x18});
+    e.bytes({0x48, 0x89, 0x42, 0x20});
+    e.bytes({0x4D, 0x8B, 0x1A});
+    e.bytes({0x41, 0xFF, 0xE3});
+    return e.c;
+}
+
+static std::vector<uint8_t> BuildWrapperCave(uint64_t counterAddr, uint64_t ringAddr, uint64_t pcmAddr,
+                                             uint64_t resumeAddr)
+{
+    Emit e;
+    auto patch32 = [&](size_t at, int32_t v) {
+        for (int i = 0; i < 4; ++i) e.c[at + i] = uint8_t((uint32_t)v >> (8 * i));
+    };
+
+    e.bytes({0x53});
+    e.bytes({0x56});
+    e.bytes({0x57});
+    e.bytes({0x41, 0x54});
+    e.bytes({0x41, 0x55});
+    e.bytes({0x41, 0x56});
+    e.bytes({0x48, 0x83, 0xEC, 0x38});
+    e.bytes({0x48, 0x89, 0xCB});
+    e.bytes({0x4C, 0x89, 0xCE});
+    e.bytes({0x4D, 0x89, 0xC4});
+
+    e.bytes({0xB8, 0x00, 0x01, 0x00, 0x00});
+    e.bytes({0x48, 0x85, 0xD2});
+    e.bytes({0x74, 0x03});
+    e.bytes({0x0F, 0xB6, 0x02});
+    e.bytes({0x41, 0x89, 0xC5});
+
+    e.bytes({0x48, 0x8B, 0x84, 0x24}); e.u32(0x90);
+    e.bytes({0x48, 0x89, 0x44, 0x24, 0x20});
+    e.bytes({0x48, 0x8B, 0x84, 0x24}); e.u32(0x98);
+    e.bytes({0x48, 0x89, 0x44, 0x24, 0x28});
+
+    e.bytes({0xE8});
+    const size_t callRel = e.c.size();
+    e.u32(0);
+    e.bytes({0x41, 0x89, 0xC6});
+    e.bytes({0x85, 0xC0});
+    e.bytes({0x0F, 0x8E});
+    const size_t jleRel = e.c.size();
+    e.u32(0);
+
+    e.bytes({0x49, 0xBA}); e.u64(counterAddr);
+    e.bytes({0xB8, 0x01, 0x00, 0x00, 0x00});
+    e.bytes({0xF0, 0x41, 0x0F, 0xC1, 0x02});
+    e.bytes({0x25}); e.u32(kRingSlots - 1);
+    e.bytes({0x89, 0xC1});
+    e.bytes({0x48, 0xC1, 0xE0, 0x06});
+    e.bytes({0x49, 0xBB}); e.u64(ringAddr);
+    e.bytes({0x49, 0x01, 0xC3});
+    e.bytes({0x48, 0xC1, 0xE1, 0x0E});
+    e.bytes({0x48, 0xBF}); e.u64(pcmAddr);
+    e.bytes({0x48, 0x01, 0xCF});
+    e.bytes({0x49, 0x89, 0xFA});
+    e.bytes({0x8B, 0x4B, 0x08});
+    e.bytes({0x83, 0xF9, 0x02});
+    e.bytes({0x7E, 0x05});
+    e.bytes({0xB9, 0x02, 0x00, 0x00, 0x00});
+    e.bytes({0x41, 0x0F, 0xAF, 0xCE});
+    e.bytes({0x81, 0xF9}); e.u32(kPcmMaxFloats);
+    e.bytes({0x7E, 0x05});
+    e.bytes({0xB9}); e.u32(kPcmMaxFloats);
+    e.bytes({0xF3, 0xA5});
+
+    e.bytes({0x49, 0x89, 0x1B});
+    e.bytes({0x4D, 0x89, 0x53, 0x08});
+    e.bytes({0x4D, 0x89, 0x6B, 0x10});
+    e.bytes({0x4D, 0x89, 0x63, 0x18});
+    e.bytes({0x4D, 0x89, 0x73, 0x20});
+    e.bytes({0x41, 0xC6, 0x43, 0x28, 0x01});
+    const size_t doneAt = e.c.size();
+    e.bytes({0x44, 0x89, 0xF0});
+    e.bytes({0x48, 0x83, 0xC4, 0x38});
+    e.bytes({0x41, 0x5E});
+    e.bytes({0x41, 0x5D});
+    e.bytes({0x41, 0x5C});
+    e.bytes({0x5F});
+    e.bytes({0x5E});
+    e.bytes({0x5B});
+    e.bytes({0xC3});
+
+    while (e.c.size() % 16) e.u8(0xCC);
+    const size_t relocAt = e.c.size();
+    for (size_t i = 0; i < sizeof(kPrologue); ++i) e.u8(kPrologue[i]);
+    e.bytes({0x49, 0xBB}); e.u64(resumeAddr);
+    e.bytes({0x41, 0xFF, 0xE3});
+
+    patch32(callRel, (int32_t)((int64_t)relocAt - (int64_t)(callRel + 4)));
+    patch32(jleRel, (int32_t)((int64_t)doneAt - (int64_t)(jleRel + 4)));
+    return e.c;
+}
+
+static bool FindProcesses(std::vector<DWORD>& pids)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{}; pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"DiscordDevelopment.exe") == 0 ||
+                _wcsicmp(pe.szExeFile, L"Discord.exe") == 0)
+                pids.push_back(pe.th32ProcessID);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return true;
+}
+
+static uint8_t* FindModule(DWORD pid, const wchar_t* name)
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+    if (snap == INVALID_HANDLE_VALUE) return nullptr;
+    MODULEENTRY32W me{}; me.dwSize = sizeof(me);
+    uint8_t* base = nullptr;
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (_wcsicmp(me.szModule, name) == 0) { base = me.modBaseAddr; break; }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+    return base;
+}
+
+static void LogDebug(const std::string& s);
+
+static bool InstallTap(Tap& t)
+{
+    t.proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, t.pid);
+    if (!t.proc) { printf("  pid %lu: open failed (%lu)\n", t.pid, GetLastError()); return false; }
+
+    uint8_t* entry = t.base + kEntryRva;
+    uint8_t live[sizeof(kPrologue)];
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(t.proc, entry, live, sizeof(live), &got) || got != sizeof(live)) {
+        printf("  pid %lu: read failed\n", t.pid); return false;
+    }
+    if (memcmp(live, kPrologue, sizeof(kPrologue)) != 0) {
+
+        const bool ours = live[0] == 0x49 && live[1] == 0xBB &&
+                          live[10] == 0x41 && live[11] == 0xFF && live[12] == 0xE3 &&
+                          memcmp(live + kPatchLen, kPrologue + kPatchLen, sizeof(kPrologue) - kPatchLen) == 0;
+        if (!ours) {
+            printf("  pid %lu: prologue mismatch at %p, not patching\n", t.pid, (void*)entry);
+            return false;
+        }
+        DWORD oldProt = 0, tmp = 0;
+        VirtualProtectEx(t.proc, entry, kPatchLen, PAGE_EXECUTE_READWRITE, &oldProt);
+        WriteProcessMemory(t.proc, entry, kPrologue, kPatchLen, nullptr);
+        VirtualProtectEx(t.proc, entry, kPatchLen, oldProt, &tmp);
+        FlushInstructionCache(t.proc, entry, kPatchLen);
+        LogDebug("[db] pid " + std::to_string(t.pid) + ": cleared a leftover hook from an earlier run");
+    }
+    if (!ReadProcessMemory(t.proc, entry, t.orig, kPatchLen, &got) || got != kPatchLen) return false;
+
+    t.cave = (uint8_t*)VirtualAllocEx(t.proc, nullptr, kAllocSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!t.cave) { printf("  pid %lu: VirtualAllocEx failed\n", t.pid); return false; }
+
+    std::vector<uint8_t> zero(kAllocSize, 0);
+    WriteProcessMemory(t.proc, t.cave, zero.data(), zero.size(), nullptr);
+
+    uint64_t counter = (uint64_t)(t.cave + kCounterOff);
+    uint64_t ring = (uint64_t)(t.cave + kRingOff);
+    uint64_t pcmArea = (uint64_t)(t.cave + kPcmOff);
+    uint8_t* entryCodeAt = t.cave + kCodeOff;
+    std::vector<uint8_t> entryCode = BuildWrapperCave(counter, ring, pcmArea, (uint64_t)(entry + sizeof(kPrologue)));
+    if (!WriteProcessMemory(t.proc, entryCodeAt, entryCode.data(), entryCode.size(), nullptr)) return false;
+
+    uint8_t jump[kPatchLen];
+    jump[0] = 0x49; jump[1] = 0xBB;
+    uint64_t target = (uint64_t)entryCodeAt;
+    for (int i = 0; i < 8; ++i) jump[2 + i] = uint8_t(target >> (8 * i));
+    jump[10] = 0x41; jump[11] = 0xFF; jump[12] = 0xE3;
+
+    DWORD oldProt = 0;
+    if (!VirtualProtectEx(t.proc, entry, kPatchLen, PAGE_EXECUTE_READWRITE, &oldProt)) return false;
+    bool ok = WriteProcessMemory(t.proc, entry, jump, kPatchLen, nullptr) != 0;
+    DWORD tmp = 0;
+    VirtualProtectEx(t.proc, entry, kPatchLen, oldProt, &tmp);
+    FlushInstructionCache(t.proc, entry, kPatchLen);
+    t.patched = ok;
+    return ok;
+}
+
+static void RemoveTap(Tap& t)
+{
+    if (!t.patched) return;
+    uint8_t* entry = t.base + kEntryRva;
+    DWORD oldProt = 0, tmp = 0;
+    VirtualProtectEx(t.proc, entry, kPatchLen, PAGE_EXECUTE_READWRITE, &oldProt);
+    WriteProcessMemory(t.proc, entry, t.orig, kPatchLen, nullptr);
+    VirtualProtectEx(t.proc, entry, kPatchLen, oldProt, &tmp);
+    FlushInstructionCache(t.proc, entry, kPatchLen);
+    t.patched = false;
+}
+
+static double DbfsOf(double v) { return v <= 1e-12 ? -120.0 : 20.0 * std::log10(v); }
+
+struct KState {
+    double s1x1[2] = {0, 0}, s1x2[2] = {0, 0}, s1y1[2] = {0, 0}, s1y2[2] = {0, 0};
+    double s2x1[2] = {0, 0}, s2x2[2] = {0, 0}, s2y1[2] = {0, 0}, s2y2[2] = {0, 0};
+    double ring[20] = {0};
+    int head = 0, filled = 0;
+};
+static const double kS1b0 = 1.53512485958697, kS1b1 = -2.69169618940638, kS1b2 = 1.19839281085285;
+static const double kS1a1 = -1.69065929318241, kS1a2 = 0.73248077421585;
+static const double kS2b0 = 1.0, kS2b1 = -2.0, kS2b2 = 1.0;
+static const double kS2a1 = -1.99004745483398, kS2a2 = 0.99007225036621;
+
+static void KUpdate(KState& k, const std::vector<float>& pcm, uint32_t frames, uint32_t channels)
+{
+    double frameSum = 0;
+    for (uint32_t c = 0; c < channels && c < 2; ++c) {
+        double acc = 0;
+        for (uint32_t i = 0; i < frames; ++i) {
+            double x = pcm[(size_t)i * channels + c];
+            double y1 = kS1b0 * x + kS1b1 * k.s1x1[c] + kS1b2 * k.s1x2[c] - kS1a1 * k.s1y1[c] - kS1a2 * k.s1y2[c];
+            k.s1x2[c] = k.s1x1[c]; k.s1x1[c] = x; k.s1y2[c] = k.s1y1[c]; k.s1y1[c] = y1;
+            double y2 = kS2b0 * y1 + kS2b1 * k.s2x1[c] + kS2b2 * k.s2x2[c] - kS2a1 * k.s2y1[c] - kS2a2 * k.s2y2[c];
+            k.s2x2[c] = k.s2x1[c]; k.s2x1[c] = y1; k.s2y2[c] = k.s2y1[c]; k.s2y1[c] = y2;
+            acc += y2 * y2;
+        }
+        frameSum += acc / frames;
+    }
+    k.ring[k.head] = frameSum;
+    k.head = (k.head + 1) % 20;
+    if (k.filled < 20) k.filled++;
+}
+
+static double MomentaryLufs(const KState& k)
+{
+    double sum = 0;
+    for (int i = 0; i < k.filled; ++i) sum += k.ring[i];
+    double ms = k.filled ? sum / k.filled : 0;
+    return ms <= 1e-12 ? -120.0 : -0.691 + 10.0 * std::log10(ms);
+}
+
+static std::map<uint64_t, KState> gK;
+static std::vector<std::pair<uint64_t, std::string>> gMap;
+static std::vector<HANDLE> gProcs;
+static bool gMapDebug = false;
+static void ProbeDecoder(HANDLE proc, uint64_t dec);
+static std::mutex gMu;
+static std::string gFilter;
+static std::string gStatus = "ready";
+
+struct LiveRow {
+    DWORD pid = 0;
+    uint64_t dec = 0;
+    double lufs = -120, rms = -120, peak = -120;
+    uint64_t frames = 0, skipped = 0;
+    DWORD seen = 0;
+};
+static std::map<std::string, LiveRow> gRows;
+static std::map<std::string, DWORD> gLastPrint;
+
+static std::mutex gViewMu;
+static std::map<std::string, FILE*> gViewFiles;
+
+static std::string ViewKey(const std::string& s)
+{
+    std::string k;
+    for (char c : s) k += (isalnum((unsigned char)c) || c == '_' || c == '-') ? c : '_';
+    return k.empty() ? std::string("none") : k;
+}
+
+static void ViewWrite(const std::string& key, const char* text)
+{
+    std::lock_guard<std::mutex> g(gViewMu);
+    FILE*& f = gViewFiles[key];
+    if (!f) {
+        CreateDirectoryA("views", nullptr);
+        f = fopen(("views\\" + key + ".log").c_str(), "a");
+    }
+    if (f) { fputs(text, f); fflush(f); }
+}
+
+static void OpenViewer(const std::string& key, const std::string& title, bool detail = false)
+{
+    CreateDirectoryA("views", nullptr);
+    FILE* touch = fopen(("views\\" + key + ".log").c_str(), "a");
+    if (touch) fclose(touch);
+    char cwd[MAX_PATH] = {0};
+    GetCurrentDirectoryA(MAX_PATH, cwd);
+    char self[MAX_PATH] = {0};
+    GetModuleFileNameA(nullptr, self, MAX_PATH);
+    std::string full = std::string(cwd) + "\\views\\" + key + ".log";
+
+    std::string cmd = std::string("\"") + self + "\" --view \"" + full + "\"" + (detail ? " --detail" : "");
+    std::vector<char> mutableCmd(cmd.begin(), cmd.end());
+    mutableCmd.push_back('\0');
+    std::string t = title;
+    std::vector<char> mutableTitle(t.begin(), t.end());
+    mutableTitle.push_back('\0');
+    STARTUPINFOA si{};
+    si.cb = sizeof(si);
+    si.lpTitle = mutableTitle.data();
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessA(nullptr, mutableCmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, cwd, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+
+static const double kPeakAlertDb = 3.5;
+
+int ViewerMain(const char* path, bool detail)
+{
+    const std::string pathStr = path;
+    const bool allUsers = pathStr.size() >= 7 && pathStr.compare(pathStr.size() - 7, 7, "all.log") == 0;
+    HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 1;
+    LARGE_INTEGER size{};
+    GetFileSizeEx(h, &size);
+    bool skipPartial = false;
+    if (size.QuadPart > 32768) {
+        LARGE_INTEGER pos;
+        pos.QuadPart = size.QuadPart - 32768;
+        SetFilePointerEx(h, pos, nullptr, FILE_BEGIN);
+        skipPartial = true;
+    }
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    {
+        DWORD mode = 0;
+        if (GetConsoleMode(out, &mode)) SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+
+    struct Who {
+        std::string name;
+        double winMax = -200;
+        uint64_t lastAbove = 0;
+    };
+    std::map<std::string, Who> who;
+    double highest = -200;
+    std::string oneName;
+    uint64_t lastTitleAt = 0;
+    std::string lastTitle;
+
+    std::vector<char> buf(1 << 16);
+    std::string pending;
+    for (;;) {
+        DWORD n = 0;
+        const bool got = ReadFile(h, buf.data(), (DWORD)buf.size(), &n, nullptr) && n > 0;
+        uint64_t now = GetTickCount64();
+        if (got) {
+            pending.append(buf.data(), n);
+            if (skipPartial) {
+                size_t nl = pending.find('\n');
+                if (nl == std::string::npos) continue;
+                pending.erase(0, nl + 1);
+                skipPartial = false;
+            }
+            std::string show;
+            size_t start = 0, nl;
+            while ((nl = pending.find('\n', start)) != std::string::npos) {
+                std::string line = pending.substr(start, nl - start);
+                start = nl + 1;
+                size_t pk = line.rfind(" peak:");
+                double peak = -200;
+                if (pk != std::string::npos) {
+                    peak = atof(line.c_str() + pk + 6);
+                    line.erase(pk);
+                }
+                if (!detail) {
+
+                    size_t sep = 0;
+                    for (int i = 0; i < 5 && sep != std::string::npos; ++i)
+                        sep = line.find(" | ", i == 0 ? 0 : sep + 3);
+                    if (sep != std::string::npos) line.erase(sep), line += " |";
+                }
+                size_t b1 = line.find(" | ");
+                std::string id, name;
+                if (b1 != std::string::npos) {
+                    id = line.substr(0, b1);
+                    size_t b2 = line.find(" | ", b1 + 3);
+                    name = line.substr(b1 + 3, (b2 == std::string::npos ? line.size() : b2) - (b1 + 3));
+                }
+                if (pk != std::string::npos) {
+                    if (allUsers) {
+                        Who& w = who[id];
+                        w.name = name;
+                        if (peak >= kPeakAlertDb) {
+                            w.winMax = (w.lastAbove == 0 || now - w.lastAbove > 2000) ? peak
+                                       : (peak > w.winMax ? peak : w.winMax);
+                            w.lastAbove = now;
+                        }
+                    } else {
+                        oneName = name;
+                        if (peak > highest) highest = peak;
+                    }
+                }
+                if (pk != std::string::npos && peak >= kPeakAlertDb) {
+                    show += "\x1b[91m";
+                    show += line;
+                    show += "\x1b[0m\n";
+                } else {
+                    show += line;
+                    show += '\n';
+                }
+            }
+            pending.erase(0, start);
+            DWORD w = 0;
+            if (!show.empty()) WriteFile(out, show.data(), (DWORD)show.size(), &w, nullptr);
+        } else {
+            Sleep(2);
+        }
+
+        if (now - lastTitleAt >= 100) {
+            lastTitleAt = now;
+            std::string title;
+            char num[48];
+            if (allUsers) {
+                std::vector<std::pair<double, std::string>> hot;
+                for (auto& kv : who)
+                    if (kv.second.lastAbove && now - kv.second.lastAbove <= 2000)
+                        hot.push_back({kv.second.winMax, kv.second.name});
+                std::sort(hot.rbegin(), hot.rend());
+                if (hot.empty()) {
+                    title = "dB Checker - all users";
+                } else {
+                    for (auto& u : hot) {
+                        snprintf(num, sizeof(num), "%.1f", u.first);
+                        title += "| " + u.second + " : (Peak: " + num + " dB) ";
+                    }
+                    title += "|";
+                }
+            } else if (oneName.empty()) {
+                title = "dB Checker - waiting for audio";
+            } else {
+                snprintf(num, sizeof(num), "%.2f", highest);
+                title = "| " + oneName + " : (Highest Peak: " + num + " dB) |";
+            }
+            if (title != lastTitle) {
+                SetConsoleTitleA(title.c_str());
+                lastTitle = title;
+            }
+        }
+    }
+    return 0;
+}
+
+static void LogLine(const std::string& s);
+
+static volatile LONG gPromptUp = 0;
+
+static void Say(const std::string& s)
+{
+    printf("%s\n", s.c_str());
+    fflush(stdout);
+}
+
+static void LogDebug(const std::string& s)
+{
+    if (gMapDebug) LogLine(s);
+}
+
+void PrintHelp()
+{
+    Say("decoder checker commands:");
+    Say("  dbchecker              open a window with every user's id, name, dB, LUFS, kbps");
+    Say("  dbchecker --detail     the same plus Opus mode, clip % and crest");
+    Say("  dbcheck <userid> [--detail]   a separate window with one user's lines");
+    Say("  dbstatus               list the people currently mapped");
+    Say("  dbmap <decoder>=<id>|<name>   set a label by hand");
+    Say("  dbdebug                show the checker's background status lines (off by default)");
+    Say("  dbprobe <decoder>      memory diagnostic for a decoder");
+    Say("  dbhelp                 show this list");
+}
+
+static bool RunCommand(const std::string& rawLine)
+{
+    std::string line = rawLine;
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    bool quiet = false;
+    {
+        if (line == "dbhelp") {
+            quiet = true;
+            PrintHelp();
+        } else if (line == "dbstatus") {
+            quiet = true;
+            std::vector<std::string> rows;
+            {
+                std::lock_guard<std::mutex> g(gMu);
+                DWORD now = GetTickCount();
+                for (auto& kv : gRows) {
+                    const LiveRow& r = kv.second;
+                    std::string label = "unmapped:" + std::to_string(r.dec);
+                    for (auto& m : gMap) if (m.first == r.dec) label = m.second;
+                    char b[240];
+                    snprintf(b, sizeof(b), "  %-44s %-6s  M %7.2f LUFS  rms %7.2f dB  frames %llu",
+                             label.c_str(), (now - r.seen < 1000) ? "live" : "idle",
+                             r.lufs, r.rms, (unsigned long long)r.frames);
+                    rows.push_back(b);
+                }
+            }
+            if (rows.empty()) Say("  no decoders yet (start a call)");
+            for (auto& r : rows) Say(r);
+        } else if (line == "dbchecker" || line == "dbchecker --detail") {
+            const bool detail = line != "dbchecker";
+            OpenViewer("all", "dB Checker - all users", detail);
+            gStatus = detail ? "opened the all-users window (detail)" : "opened the all-users window";
+        } else if (line.rfind("dbcheck ", 0) == 0) {
+            std::string who = line.substr(8);
+            bool detail = false;
+            size_t d = who.find(" --detail");
+            if (d != std::string::npos && who.find_first_not_of(' ', d + 9) == std::string::npos) {
+                detail = true;
+                who.erase(d);
+            }
+            while (!who.empty() && who.back() == ' ') who.pop_back();
+            if (who.empty()) {
+                gStatus = "usage: dbcheck <userid> [--detail]";
+            } else {
+                OpenViewer(ViewKey(who), "dB Checker - " + who, detail);
+                gStatus = "opened a window for " + who + (detail ? " (detail)" : "");
+            }
+        } else if (line == "dbcheck") {
+            gStatus = "usage: dbcheck <userid>";
+        } else if (line.rfind("dbmap ", 0) == 0) {
+            std::string spec = line.substr(6);
+            size_t eq = spec.find('=');
+            if (eq != std::string::npos) {
+                uint64_t dec = strtoull(spec.substr(0, eq).c_str(), nullptr, 0);
+                std::lock_guard<std::mutex> g(gMu);
+                gMap.push_back({dec, spec.substr(eq + 1)});
+                gStatus = "mapped " + spec;
+            } else {
+                gStatus = "usage: dbmap <decoder>=<id>|<name>";
+            }
+        } else if (line == "dbdebug") {
+            std::lock_guard<std::mutex> g(gMu);
+            gMapDebug = !gMapDebug;
+            gStatus = gMapDebug ? "mapper status lines on" : "mapper status lines off";
+        } else if (line.rfind("dbprobe ", 0) == 0) {
+            uint64_t dec = strtoull(line.substr(8).c_str(), nullptr, 0);
+            for (HANDLE p : gProcs) std::thread([p, dec]() { ProbeDecoder(p, dec); }).detach();
+            gStatus = "probing " + std::to_string(dec);
+        } else {
+            return false;
+        }
+    }
+    if (!quiet) {
+        std::string s;
+        {
+            std::lock_guard<std::mutex> g(gMu);
+            s = gStatus;
+        }
+        Say("[db] " + s);
+    }
+    return true;
+}
+
+static uint32_t SamplesFromToc(uint8_t toc)
+{
+    const uint32_t cfg = toc >> 3;
+    uint32_t dur48;
+    if (cfg < 12)       dur48 = (cfg & 3) == 0 ? 480 : (cfg & 3) == 1 ? 960 : (cfg & 3) == 2 ? 1920 : 2880;
+    else if (cfg < 16)  dur48 = (cfg & 1) == 0 ? 480 : 960;
+    else                dur48 = (cfg & 3) == 0 ? 120 : (cfg & 3) == 1 ? 240 : (cfg & 3) == 2 ? 480 : 960;
+    const uint32_t code = toc & 3;
+    const uint32_t count = (code == 0 || code == 3) ? 1 : 2;
+    return dur48 * count;
+}
+
+static std::string gOut;
+static std::mutex gOutMu;
+static std::vector<std::pair<uint64_t, std::string>> gRoster;
+static std::map<uint64_t, bool> gTried;
+
+static void ProbeDecoder(HANDLE proc, uint64_t dec)
+{
+    std::map<uint64_t, int> votes;
+    int hits = 0;
+    uint8_t pat[8];
+    memcpy(pat, &dec, 8);
+    uint64_t addr = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (VirtualQueryEx(proc, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+        uint64_t base = (uint64_t)mbi.BaseAddress, size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && size <= (64u << 20) &&
+            (mbi.Protect == PAGE_READWRITE || mbi.Protect == PAGE_WRITECOPY)) {
+            std::vector<uint8_t> buf((size_t)size);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(proc, (LPCVOID)base, buf.data(), (SIZE_T)size, &got) && got >= 8) {
+                for (size_t i = 0; i + 8 <= got; i += 8) {
+                    if (memcmp(&buf[i], pat, 8) != 0) continue;
+                    hits++;
+                    std::vector<uint8_t> win(2048);
+                    SIZE_T g2 = 0;
+                    if (!ReadProcessMemory(proc, (LPCVOID)(base + i - 1024), win.data(), win.size(), &g2) || g2 < win.size()) continue;
+                    for (size_t k = 0; k + 8 <= win.size(); k += 8) {
+                        uint64_t v;
+                        memcpy(&v, win.data() + k, 8);
+                        if (v >= 100000000000000000ULL && v <= 2000000000000000000ULL && v != dec) votes[v]++;
+                    }
+                }
+            }
+        }
+        if (base + size <= addr) break;
+        addr = base + size;
+    }
+    std::string out = "[probe] decoder " + std::to_string(dec) + ": exact pointer hits " + std::to_string(hits) + "\n";
+    for (auto& r : gRoster) {
+        auto it = votes.find(r.first);
+        out += "  roster " + r.second + " : " + std::to_string(it == votes.end() ? 0 : it->second) + "\n";
+    }
+    std::vector<std::pair<int, uint64_t>> top;
+    for (auto& v : votes) top.push_back({v.second, v.first});
+    std::sort(top.rbegin(), top.rend());
+    for (size_t i = 0; i < top.size() && i < 8; ++i)
+        out += "  near " + std::to_string(top[i].second) + " : " + std::to_string(top[i].first) + "\n";
+    std::lock_guard<std::mutex> o(gOutMu);
+    gOut += out;
+}
+
+static void WriterThread()
+{
+    for (;;) {
+        std::string chunk;
+        {
+            std::lock_guard<std::mutex> g(gOutMu);
+            chunk.swap(gOut);
+        }
+        if (chunk.empty()) { Sleep(2); continue; }
+        if (gPromptUp) {
+
+            chunk = "\r" + std::string(79, ' ') + "\r" + chunk + "Xores> ";
+        }
+        fwrite(chunk.data(), 1, chunk.size(), stdout);
+        fflush(stdout);
+    }
+}
+
+static void LoadRoster(const char* path)
+{
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        std::string s = line;
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        size_t bar = s.find('|');
+        if (bar == std::string::npos) continue;
+        gRoster.push_back({strtoull(s.substr(0, bar).c_str(), nullptr, 10), s});
+    }
+    fclose(f);
+}
+
+static std::string AutoMapUser(HANDLE proc, uint64_t dec)
+{
+    std::map<uint64_t, int> votes;
+    uint8_t pat[8];
+    memcpy(pat, &dec, 8);
+    uint64_t addr = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (VirtualQueryEx(proc, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+        uint64_t base = (uint64_t)mbi.BaseAddress, size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && size <= (64u << 20) &&
+            (mbi.Protect == PAGE_READWRITE || mbi.Protect == PAGE_WRITECOPY)) {
+            std::vector<uint8_t> buf((size_t)size);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(proc, (LPCVOID)base, buf.data(), (SIZE_T)size, &got) && got >= 8) {
+                for (size_t i = 0; i + 8 <= got; i += 8) {
+                    if (memcmp(&buf[i], pat, 8) != 0) continue;
+                    uint8_t win[256];
+                    SIZE_T g2 = 0;
+                    if (!ReadProcessMemory(proc, (LPCVOID)(base + i - 128), win, sizeof(win), &g2) || g2 < sizeof(win)) continue;
+                    for (size_t k = 0; k + 8 <= sizeof(win); k += 8) {
+                        uint64_t v;
+                        memcpy(&v, win + k, 8);
+                        if (v != dec) votes[v]++;
+                    }
+                }
+            }
+        }
+        if (base + size <= addr) break;
+        addr = base + size;
+    }
+    std::string best;
+    int bestVotes = 0;
+    for (auto& r : gRoster) {
+        auto it = votes.find(r.first);
+        if (it != votes.end() && it->second > bestVotes) { bestVotes = it->second; best = r.second; }
+    }
+    return best;
+}
+
+static std::mutex gWireMu;
+static std::map<uint32_t, std::deque<uint64_t>> gWire;
+static std::mutex gPkMu;
+static std::map<uint64_t, std::deque<uint64_t>> gDecPk;
+
+static std::map<uint64_t, std::deque<std::pair<uint64_t, uint32_t>>> gDecLen;
+static std::map<uint32_t, std::deque<std::pair<uint64_t, uint32_t>>> gWireSz;
+static std::map<uint32_t, std::vector<int32_t>> gSeenSeq;
+static std::map<uint32_t, std::string> gSsrcUser;
+static std::map<uint32_t, int> gSsrcTries;
+static std::map<uint32_t, std::map<uint64_t, int>> gSsrcVotes;
+static int gOverhead = 35;
+static const int kUserIdBeforeSsrc = 316;
+
+static void LogLine(const std::string& s)
+{
+    std::lock_guard<std::mutex> o(gOutMu);
+    gOut += s + "\n";
+}
+
+static void SnifferThread()
+{
+    WSADATA w;
+    if (WSAStartup(MAKEWORD(2, 2), &w) != 0) { LogLine("[sniffer] WSAStartup failed"); return; }
+    SOCKET u = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in rem{};
+    rem.sin_family = AF_INET;
+    rem.sin_port = htons(80);
+    inet_pton(AF_INET, "8.8.8.8", &rem.sin_addr);
+    connect(u, (sockaddr*)&rem, sizeof(rem));
+    sockaddr_in loc{};
+    int ll = sizeof(loc);
+    getsockname(u, (sockaddr*)&loc, &ll);
+    closesocket(u);
+    loc.sin_port = 0;
+
+    SOCKET s = socket(AF_INET, SOCK_RAW, IPPROTO_IP);
+    if (s == INVALID_SOCKET) { LogLine("[sniffer] raw socket failed, error " + std::to_string(WSAGetLastError()) + " (needs admin)"); return; }
+    if (bind(s, (sockaddr*)&loc, sizeof(loc)) != 0) { LogLine("[sniffer] bind failed, error " + std::to_string(WSAGetLastError())); closesocket(s); return; }
+    int on = 1;
+    setsockopt(s, IPPROTO_IP, IP_HDRINCL, (const char*)&on, sizeof(on));
+    DWORD inb = RCVALL_ON, ret = 0;
+    if (WSAIoctl(s, SIO_RCVALL, &inb, sizeof(inb), nullptr, 0, &ret, nullptr, nullptr) != 0) { LogLine("[sniffer] SIO_RCVALL failed, error " + std::to_string(WSAGetLastError())); closesocket(s); return; }
+    char ipText[64];
+    inet_ntop(AF_INET, &loc.sin_addr, ipText, sizeof(ipText));
+    LogDebug(std::string("[sniffer] listening on ") + ipText);
+
+    std::vector<uint8_t> buf(65536);
+    while (gRun) {
+        int n = recv(s, (char*)buf.data(), (int)buf.size(), 0);
+        if (n < 40 || (buf[0] >> 4) != 4 || buf[9] != 17) continue;
+        size_t ihl = (buf[0] & 0x0F) * 4;
+        if ((size_t)n < ihl + 8 + 12) continue;
+        if (memcmp(&buf[16], &loc.sin_addr, 4) != 0) continue;
+        const uint8_t* rtp = &buf[ihl + 8];
+        if ((rtp[0] >> 6) != 2 || (rtp[1] & 0x7F) != 120) continue;
+        uint32_t ssrc = ((uint32_t)rtp[8] << 24) | ((uint32_t)rtp[9] << 16) | ((uint32_t)rtp[10] << 8) | rtp[11];
+        uint64_t now = GetTickCount64();
+
+        size_t hdr = 12 + 4 * (size_t)(rtp[0] & 0x0F);
+        size_t udpPayload = (size_t)n - ihl - 8;
+        if (rtp[0] & 0x10) {
+            if (udpPayload < hdr + 4) continue;
+            hdr += 4 + 4 * (((size_t)rtp[hdr + 2] << 8) | rtp[hdr + 3]);
+        }
+        uint32_t payloadBytes = udpPayload > hdr ? (uint32_t)(udpPayload - hdr) : 0;
+        const uint16_t rtpSeq = (uint16_t)(((uint16_t)rtp[2] << 8) | rtp[3]);
+        std::lock_guard<std::mutex> g(gWireMu);
+
+        auto& seen = gSeenSeq[ssrc];
+        if (seen.empty()) seen.assign(256, -1);
+        if (seen[rtpSeq & 255] == (int32_t)rtpSeq) continue;
+        seen[rtpSeq & 255] = (int32_t)rtpSeq;
+        auto& dq = gWire[ssrc];
+        dq.push_back(now);
+        while (!dq.empty() && now - dq.front() > 15000) dq.pop_front();
+        auto& sz = gWireSz[ssrc];
+        sz.push_back({now, payloadBytes});
+        while (!sz.empty() && now - sz.front().first > 15000) sz.pop_front();
+    }
+    closesocket(s);
+}
+
+static std::map<uint64_t, int> UserVotesForSsrc(HANDLE proc, uint32_t ssrc)
+{
+    std::map<uint64_t, int> votes;
+    uint8_t pat[4];
+    memcpy(pat, &ssrc, 4);
+    uint64_t addr = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (VirtualQueryEx(proc, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+        uint64_t base = (uint64_t)mbi.BaseAddress, size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && size <= (64u << 20) &&
+            (mbi.Protect == PAGE_READWRITE || mbi.Protect == PAGE_WRITECOPY)) {
+            std::vector<uint8_t> buf((size_t)size);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(proc, (LPCVOID)base, buf.data(), (SIZE_T)size, &got) && got > 8) {
+                for (size_t i = kUserIdBeforeSsrc; i + 4 <= got; i += 4) {
+                    if (memcmp(&buf[i], pat, 4) != 0) continue;
+                    uint64_t v;
+                    memcpy(&v, &buf[i - kUserIdBeforeSsrc], 8);
+                    if (v >= 100000000000000000ULL && v <= 2000000000000000000ULL) votes[v]++;
+                }
+            }
+        }
+        if (base + size <= addr) break;
+        addr = base + size;
+    }
+    return votes;
+}
+
+static std::map<std::string, std::string> gNameCache;
+
+static std::string UsernameForId(HANDLE proc, const std::string& id)
+{
+    std::map<std::string, int> votes;
+    const std::string key = "username\":\"";
+    uint64_t addr = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    while (VirtualQueryEx(proc, (LPCVOID)addr, &mbi, sizeof(mbi))) {
+        uint64_t base = (uint64_t)mbi.BaseAddress, size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && size <= (128u << 20) && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_READONLY))) {
+            std::vector<char> buf((size_t)size);
+            SIZE_T got = 0;
+            if (ReadProcessMemory(proc, (LPCVOID)base, buf.data(), (SIZE_T)size, &got) && got > id.size()) {
+                const char* b = buf.data();
+                const char* end = b + got;
+                const char* p = b;
+                int seen = 0;
+                while (seen < 400 && (p = (const char*)memchr(p, id[0], (size_t)(end - p))) != nullptr) {
+                    if ((size_t)(end - p) >= id.size() && memcmp(p, id.data(), id.size()) == 0) {
+                        seen++;
+                        const char* lo = p - 300 < b ? b : p - 300;
+                        const char* hi = p + 500 > end ? end : p + 500;
+                        std::string win(lo, hi);
+                        size_t k = 0;
+                        while ((k = win.find(key, k)) != std::string::npos) {
+                            size_t s = k + key.size();
+                            size_t e = win.find('"', s);
+                            if (e != std::string::npos && e > s && e - s <= 40) {
+                                std::string nm = win.substr(s, e - s);
+                                bool printable = true;
+                                for (unsigned char ch : nm) if (ch < 32) printable = false;
+                                if (printable) votes[nm]++;
+                            }
+                            k = s;
+                        }
+                        p += id.size();
+                    } else {
+                        p++;
+                    }
+                }
+            }
+        }
+        if (base + size <= addr) break;
+        addr = base + size;
+    }
+    std::string best;
+    int bestVotes = 0;
+    for (auto& v : votes) if (v.second > bestVotes) { bestVotes = v.second; best = v.first; }
+    return bestVotes >= 2 ? best : std::string();
+}
+
+static double SizeSequenceMatch(const std::vector<uint32_t>& D, const std::vector<uint32_t>& W, int* bestC)
+{
+    double best = 0;
+    for (int c = 4; c <= 90; ++c) {
+        for (int k = -120; k <= 120; ++k) {
+            int matches = 0, tried = 0;
+            for (size_t i = 0; i < D.size(); ++i) {
+                long j = (long)i + k;
+                if (j < 0 || j >= (long)W.size()) continue;
+                tried++;
+                if (D[i] + (uint32_t)c == W[(size_t)j]) matches++;
+            }
+            if (tried < 15) continue;
+            double r = (double)matches / (double)D.size();
+            if (r > best) { best = r; if (bestC) *bestC = c; }
+        }
+    }
+    return best;
+}
+
+static void MapperThread()
+{
+    const int NB = 20;
+    const uint64_t BW = 300;
+    while (gRun) {
+        Sleep(500);
+        uint64_t now = GetTickCount64();
+        std::map<uint32_t, std::vector<int>> wireB;
+        std::map<uint64_t, std::vector<int>> decB;
+        {
+            std::lock_guard<std::mutex> g(gWireMu);
+            for (auto& kv : gWire) {
+                std::vector<int> b(NB, 0);
+                for (uint64_t t : kv.second) {
+                    uint64_t age = now - t;
+                    if (age < NB * BW) b[NB - 1 - (int)(age / BW)]++;
+                }
+                wireB[kv.first] = b;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> g(gPkMu);
+            for (auto& kv : gDecPk) {
+                auto& dq = kv.second;
+                while (!dq.empty() && now - dq.front() > 15000) dq.pop_front();
+                std::vector<int> b(NB, 0);
+                for (uint64_t t : dq) {
+                    uint64_t age = now - t;
+                    if (age < NB * BW) b[NB - 1 - (int)(age / BW)]++;
+                }
+                decB[kv.first] = b;
+            }
+        }
+
+        static uint64_t lastDump = 0;
+        if (gMapDebug && now - lastDump > 20000) {
+            lastDump = now;
+            FILE* f = fopen("seq_dump.txt", "w");
+            if (f) {
+                {
+                    std::lock_guard<std::mutex> g(gPkMu);
+                    for (auto& kv : gDecLen)
+                        for (auto& e : kv.second)
+                            if (now - e.first < 10000)
+                                fprintf(f, "D %llu %lld %u\n", (unsigned long long)kv.first, (long long)e.first - (long long)now, e.second);
+                }
+                {
+                    std::lock_guard<std::mutex> g(gWireMu);
+                    for (auto& kv : gWireSz)
+                        for (auto& e : kv.second)
+                            if (now - e.first < 10000)
+                                fprintf(f, "W %u %lld %u\n", kv.first, (long long)e.first - (long long)now, e.second);
+                }
+                fclose(f);
+            }
+        }
+
+        static uint64_t lastReport = 0;
+        if (gMapDebug && now - lastReport > 3000) {
+            lastReport = now;
+            std::string rep = "[map] wire:";
+            for (auto& w : wireB) {
+                int sum = 0;
+                for (int x : w.second) sum += x;
+                if (sum >= 3) { char b[64]; snprintf(b, sizeof(b), " ssrc %#x=%d", w.first, sum); rep += b; }
+            }
+
+            auto stat = [](const std::deque<std::pair<uint64_t, uint32_t>>& q, uint64_t nowMs, char* out, size_t cap) {
+                double sum = 0; int n = 0; uint32_t mn = 0xFFFFFFFF, mx = 0;
+                for (auto& e : q) {
+                    if (nowMs - e.first > 6000) continue;
+                    sum += e.second; n++;
+                    if (e.second < mn) mn = e.second;
+                    if (e.second > mx) mx = e.second;
+                }
+                if (n) snprintf(out, cap, "n%d mean%.0f [%u..%u]", n, sum / n, mn, mx);
+                else snprintf(out, cap, "n0");
+            };
+            {
+                std::lock_guard<std::mutex> g(gWireMu);
+                for (auto& kv : gWireSz) {
+                    char b[96]; stat(kv.second, now, b, sizeof(b));
+                    char l[128]; snprintf(l, sizeof(l), " | wire-size ssrc %#x: %s", kv.first, b);
+                    rep += l;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> g(gPkMu);
+                for (auto& kv : gDecLen) {
+                    char b[96]; stat(kv.second, now, b, sizeof(b));
+                    char l[128]; snprintf(l, sizeof(l), " | dec-len %llu: %s", (unsigned long long)kv.first, b);
+                    rep += l;
+                }
+            }
+            rep += " | decoders (all decodes):";
+            for (auto& d : decB) {
+                int sum = 0;
+                for (int x : d.second) sum += x;
+                char b[96]; snprintf(b, sizeof(b), " %llu=%d", (unsigned long long)d.first, sum);
+                rep += b;
+            }
+            LogLine(rep);
+        }
+        for (auto& d : decB) {
+            int dsum = 0;
+            for (int x : d.second) dsum += x;
+            if (dsum < 10) continue;
+            {
+                std::lock_guard<std::mutex> g(gMu);
+                bool mapped = false;
+                for (auto& m : gMap) if (m.first == d.first) mapped = true;
+                if (mapped) continue;
+            }
+
+            std::vector<uint32_t> D;
+            {
+                std::lock_guard<std::mutex> g(gPkMu);
+                auto it = gDecLen.find(d.first);
+                if (it != gDecLen.end())
+                    for (auto& e : it->second) if (now - e.first <= 6000) D.push_back(e.second);
+            }
+            if (D.size() < 20) continue;
+            double decBytes = 0;
+            for (uint32_t x : D) decBytes += x;
+
+            uint32_t bestSsrc = 0;
+            double bestRatio = 0, secondRatio = 0;
+            int bestC = 0;
+            struct RateFit { uint32_t ssrc; double err; };
+            std::vector<RateFit> rates;
+            {
+                std::lock_guard<std::mutex> g(gWireMu);
+                for (auto& kv : gWireSz) {
+                    std::vector<uint32_t> W;
+                    double w6 = 0;
+                    int n6 = 0;
+                    for (auto& e : kv.second) {
+                        if (now - e.first <= 8000) W.push_back(e.second);
+                        if (now - e.first <= 6000) { w6 += e.second; n6++; }
+                    }
+                    if (W.size() < 10) continue;
+                    int c = 0;
+                    double r = SizeSequenceMatch(D, W, &c);
+                    if (r > bestRatio) { secondRatio = bestRatio; bestRatio = r; bestSsrc = kv.first; bestC = c; }
+                    else if (r > secondRatio) secondRatio = r;
+                    double wireBytes = w6 - (double)gOverhead * n6;
+                    rates.push_back({kv.first, std::fabs(decBytes - wireBytes) / decBytes});
+                }
+            }
+
+            bool matched = bestSsrc && bestRatio >= 0.5 && bestRatio - secondRatio >= 0.2;
+            double fit = 1.0 - bestRatio;
+            if (matched) {
+                gOverhead = bestC;
+            } else {
+
+                std::sort(rates.begin(), rates.end(), [](const RateFit& a, const RateFit& b) { return a.err < b.err; });
+                if (!rates.empty() && rates[0].err < 0.12 && (rates.size() == 1 || rates[1].err - rates[0].err > 0.15)) {
+                    bestSsrc = rates[0].ssrc;
+                    fit = rates[0].err;
+                    matched = true;
+                }
+            }
+            const double bestErr = fit;
+            if (!matched) {
+                char b[220];
+                snprintf(b, sizeof(b), "[map] decoder %llu: no clear SSRC (size match %.2f vs %.2f, byte-rate error %.2f)",
+                         (unsigned long long)d.first, bestRatio, secondRatio, rates.empty() ? 9.99 : rates[0].err);
+                if (gMapDebug) LogLine(b);
+                continue;
+            }
+
+            std::string id;
+            {
+                std::lock_guard<std::mutex> g(gMu);
+                auto it = gSsrcUser.find(bestSsrc);
+                if (it != gSsrcUser.end()) id = it->second;
+            }
+            if (id.empty()) {
+                if (gSsrcTries[bestSsrc]++ >= 6) continue;
+                auto votesFor = [&](uint32_t ssrc) -> std::map<uint64_t, int>& {
+                    auto it = gSsrcVotes.find(ssrc);
+                    if (it == gSsrcVotes.end()) {
+                        std::map<uint64_t, int> merged;
+                        for (HANDLE p : gProcs)
+                            for (auto& kv : UserVotesForSsrc(p, ssrc)) merged[kv.first] += kv.second;
+                        it = gSsrcVotes.emplace(ssrc, std::move(merged)).first;
+                    }
+                    return it->second;
+                };
+                std::map<uint64_t, int>& mine = votesFor(bestSsrc);
+
+                if (id.empty()) {
+                    std::vector<uint32_t> others;
+                    for (auto& w : wireB) {
+                        int sum = 0;
+                        for (int x : w.second) sum += x;
+                        if (w.first != bestSsrc && sum >= 3) others.push_back(w.first);
+                    }
+                    for (uint32_t o : others) votesFor(o);
+                    std::vector<std::pair<int, uint64_t>> cands;
+                    for (auto& kv : mine) {
+                        bool shared = false;
+                        for (uint32_t o : others) if (gSsrcVotes[o].count(kv.first)) shared = true;
+                        if (!shared) cands.push_back({kv.second, kv.first});
+                    }
+                    std::sort(cands.rbegin(), cands.rend());
+                    for (size_t i = 0; i < cands.size() && i < 6 && id.empty(); ++i) {
+                        std::string cid = std::to_string(cands[i].second);
+                        auto nc = gNameCache.find(cid);
+                        std::string name = nc != gNameCache.end() ? nc->second : std::string();
+                        if (name.empty()) {
+                            for (HANDLE p : gProcs) {
+                                name = UsernameForId(p, cid);
+                                if (!name.empty()) break;
+                            }
+                            if (!name.empty()) gNameCache[cid] = name;
+                        }
+                        if (!name.empty()) id = cid;
+                    }
+                }
+                if (id.empty()) {
+                    if (gMapDebug) {
+                        std::vector<std::pair<int, uint64_t>> top;
+                        for (auto& kv : mine) top.push_back({kv.second, kv.first});
+                        std::sort(top.rbegin(), top.rend());
+                        std::string s = "[map] ssrc " + std::to_string(bestSsrc) + " (decoder " + std::to_string(d.first) +
+                                        ") has no trustworthy user; numbers 316 bytes before it:";
+                        if (top.empty()) s += " none";
+                        for (size_t i = 0; i < top.size() && i < 5; ++i)
+                            s += " " + std::to_string(top[i].second) + "x" + std::to_string(top[i].first);
+                        LogLine(s);
+                    }
+                    gSsrcVotes.erase(bestSsrc);
+                    continue;
+                }
+                std::lock_guard<std::mutex> g(gMu);
+                gSsrcUser[bestSsrc] = id;
+            }
+
+            std::string label = id + "|-";
+            {
+                auto nc = gNameCache.find(id);
+                if (nc == gNameCache.end()) {
+                    std::string name;
+                    for (HANDLE p : gProcs) {
+                        name = UsernameForId(p, id);
+                        if (!name.empty()) break;
+                    }
+                    if (!name.empty()) nc = gNameCache.emplace(id, name).first;
+                }
+                if (nc != gNameCache.end()) label = id + "|" + nc->second;
+            }
+            {
+                std::lock_guard<std::mutex> g(gMu);
+                gMap.push_back({d.first, label});
+            }
+            char note[400];
+            snprintf(note, sizeof(note), "[auto] decoder %llu = ssrc %#x -> %s (fit %.2f)\n",
+                     (unsigned long long)d.first, bestSsrc, label.c_str(), bestErr);
+            if (gMapDebug) {
+                std::lock_guard<std::mutex> o(gOutMu);
+                gOut += note;
+            }
+        }
+    }
+}
+
+struct FrameMetrics {
+    double clipPct;
+    double crestDb;
+};
+
+static FrameMetrics ComputeFrameMetrics(const std::vector<float>& pcm)
+{
+    FrameMetrics m{0.0, 0.0};
+    if (pcm.empty()) return m;
+    size_t clipped = 0;
+    float peakAbs = 0.0f;
+    double sq = 0.0;
+    for (float f : pcm) {
+        const float a = fabsf(f);
+        if (a >= 1.0f) ++clipped;
+        peakAbs = fmaxf(peakAbs, a);
+        sq += (double)f * (double)f;
+    }
+    m.clipPct = 100.0 * (double)clipped / (double)pcm.size();
+    const double rms = std::sqrt(sq / (double)pcm.size());
+    m.crestDb = (rms > 1e-9 && peakAbs > 0.0f) ? 20.0 * std::log10((double)peakAbs / rms) : 0.0;
+    return m;
+}
+
+static std::string OpusModeText(uint8_t toc)
+{
+    const unsigned cfg = toc >> 3;
+    const bool stereo = ((toc >> 2) & 1) != 0;
+    const char* mode;
+    const char* bw;
+    const char* dur;
+    if (cfg < 12) {
+        static const char* kBw[3] = {"NB", "MB", "WB"};
+        static const char* kDur[4] = {"10ms", "20ms", "40ms", "60ms"};
+        mode = "SILK"; bw = kBw[cfg / 4]; dur = kDur[cfg % 4];
+    } else if (cfg < 16) {
+        mode = "HYB"; bw = cfg < 14 ? "SWB" : "FB"; dur = (cfg & 1) ? "20ms" : "10ms";
+    } else {
+        static const char* kBw[4] = {"NB", "WB", "SWB", "FB"};
+        static const char* kDur[4] = {"2.5ms", "5ms", "10ms", "20ms"};
+        mode = "CELT"; bw = kBw[(cfg - 16) / 4]; dur = kDur[cfg % 4];
+    }
+    return std::string(mode) + " " + bw + " " + dur + (stereo ? " ST" : " MONO");
+}
+
+struct BitrateWindow {
+    std::deque<std::pair<uint32_t, uint32_t>> frames;
+    uint64_t bytes = 0, samples = 0;
+};
+
+static double PushBitrate(BitrateWindow& w, uint32_t bytes, uint32_t samplesPerChannel)
+{
+    w.frames.push_back({bytes, samplesPerChannel});
+    w.bytes += bytes;
+    w.samples += samplesPerChannel;
+    while (w.frames.size() > 50) {
+        w.bytes -= w.frames.front().first;
+        w.samples -= w.frames.front().second;
+        w.frames.pop_front();
+    }
+    return w.samples ? (double)w.bytes * 8.0 * 48.0 / (double)w.samples : 0.0;
+}
+
+static std::map<uint64_t, BitrateWindow> gBitrate;
+
+static void Poll(Tap& t)
+{
+    uint32_t count = 0;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(t.proc, t.cave + kCounterOff, &count, 4, &got)) return;
+    if (count == t.lastSeq) return;
+    if (count - t.lastSeq > kRingSlots) t.lastSeq = count - kRingSlots;
+
+    struct Agg { double sumSq = 0; double peak = 0; uint64_t n = 0; uint32_t calls = 0; uint32_t channels = 0; };
+    std::map<uint64_t, Agg> batch;
+    while (t.lastSeq != count) {
+        uint32_t idx = t.lastSeq & (kRingSlots - 1);
+        Slot s{};
+        if (!ReadProcessMemory(t.proc, t.cave + kRingOff + idx * kSlotBytes, &s, sizeof(s), &got)) break;
+        if (!s.ready) {
+
+            if (t.stuckAt == 0) t.stuckAt = GetTickCount();
+            if (GetTickCount() - t.stuckAt < 50) break;
+        }
+        t.stuckAt = 0;
+        t.lastSeq++;
+        uint8_t zero = 0;
+        WriteProcessMemory(t.proc, t.cave + kRingOff + idx * kSlotBytes + 40, &zero, 1, nullptr);
+        if (!s.ready) continue;
+        if (!s.st || !s.pcm) continue;
+        {
+
+            std::lock_guard<std::mutex> pk(gPkMu);
+            uint64_t tnow = GetTickCount64();
+            gDecPk[s.st].push_back(tnow);
+            if (s.len > 0 && s.len < 4000) {
+                auto& dl = gDecLen[s.st];
+                dl.push_back({tnow, (uint32_t)s.len});
+                while (!dl.empty() && tnow - dl.front().first > 15000) dl.pop_front();
+            }
+        }
+        uint32_t channels = 0;
+        ReadProcessMemory(t.proc, (uint8_t*)s.st + 8, &channels, 4, &got);
+        if (channels < 1 || channels > 2) continue;
+
+        if (s.frame & 0x100) continue;
+
+        const uint32_t frames = (uint32_t)s.ret;
+        if (frames == 0 || (size_t)frames * channels > kPcmMaxFloats) continue;
+
+        size_t nfloats = (size_t)frames * channels;
+        std::vector<float> pcm(nfloats);
+
+        if (!ReadProcessMemory(t.proc, (void*)s.pcm, pcm.data(), nfloats * 4, &got) || got != nfloats * 4) continue;
+
+        bool clean = true;
+
+        for (float f : pcm) if (!std::isfinite(f)) { clean = false; break; }
+        if (!clean) { t.skipped++; continue; }
+
+        KUpdate(gK[s.st], pcm, frames, channels);
+
+        {
+
+            float maxAmp = 0.0f;
+            for (float f : pcm) maxAmp = fmaxf(maxAmp, f);
+            const double frameDb = maxAmp > 0.0f ? (double)(log10f(maxAmp) * 10.0f) : -120.0;
+            const double framePeak = frameDb;
+            double frameLufs = MomentaryLufs(gK[s.st]);
+            std::string id = "unmapped:" + std::to_string(s.st), name = "-";
+            bool show = true;
+            {
+                std::lock_guard<std::mutex> g(gMu);
+                for (auto& m : gMap) {
+                    if (m.first != s.st) continue;
+                    size_t bar = m.second.find('|');
+                    id = bar == std::string::npos ? m.second : m.second.substr(0, bar);
+                    name = bar == std::string::npos ? "-" : m.second.substr(bar + 1);
+                }
+                show = true;
+            }
+            if (show) {
+                const FrameMetrics fm = ComputeFrameMetrics(pcm);
+                const double kbps = PushBitrate(gBitrate[s.st], (uint32_t)s.len, frames);
+                const std::string mode = OpusModeText((uint8_t)s.frame);
+                char line[480];
+
+                snprintf(line, sizeof(line), "%s | %s | %.2f dB | %.2f LUFS | %.0f kbps | %s | clip %.1f%% | crest %.1f dB | peak:%.2f\n",
+                         id.c_str(), name.c_str(), frameDb, frameLufs, kbps, mode.c_str(), fm.clipPct, fm.crestDb, framePeak);
+
+                ViewWrite("all", line);
+                if (id.rfind("unmapped:", 0) != 0) ViewWrite(ViewKey(id), line);
+            }
+        }
+        Agg& a = batch[s.st];
+        a.channels = channels;
+        a.calls++;
+        for (float f : pcm) {
+            a.sumSq += (double)f * f;
+            double af = std::fabs(f);
+            if (af > a.peak) a.peak = af;
+        }
+        a.n += nfloats;
+    }
+
+    DWORD now = GetTickCount();
+    std::lock_guard<std::mutex> g(gMu);
+    for (auto& kv : batch) {
+        const Agg& a = kv.second;
+        if (a.n == 0) continue;
+        std::string key = std::to_string(t.pid) + ":" + std::to_string(kv.first);
+        LiveRow& lr = gRows[key];
+        lr.pid = t.pid;
+        lr.dec = kv.first;
+        lr.lufs = MomentaryLufs(gK[kv.first]);
+        lr.rms = DbfsOf(std::sqrt(a.sumSq / (double)a.n));
+        lr.peak = DbfsOf(a.peak);
+        lr.frames += a.calls;
+        lr.skipped = t.skipped;
+        lr.seen = now;
+
+        std::string id = "unmapped:" + std::to_string(kv.first);
+        std::string name = "-";
+        for (auto& m : gMap) {
+            if (m.first != kv.first) continue;
+            size_t bar = m.second.find('|');
+            id = bar == std::string::npos ? m.second : m.second.substr(0, bar);
+            name = bar == std::string::npos ? "-" : m.second.substr(bar + 1);
+        }
+    }
+}
+
+static void Redraw()
+{
+    std::lock_guard<std::mutex> g(gMu);
+    DWORD now = GetTickCount();
+    std::string out = "\x1b[H";
+    char buf[320];
+    snprintf(buf, sizeof(buf), "dB Checker  live decoder levels   [%s]\x1b[K\n",
+             gFilter.empty() ? "all users" : gFilter.c_str());
+    out += buf;
+    snprintf(buf, sizeof(buf), "%-6s %-18s %-20s %9s %9s %9s %8s %7s  %s\x1b[K\n",
+             "PID", "DECODER", "USER", "M LUFS", "RMS dBFS", "PEAK dBFS", "FRAMES", "SKIP", "STATE");
+    out += buf;
+    for (auto& kv : gRows) {
+        const LiveRow& r = kv.second;
+        std::string label = "-";
+        for (auto& m : gMap) if (m.first == r.dec) label = m.second;
+        if (!gFilter.empty() && label != gFilter) continue;
+        const char* state = (now - r.seen < 1000) ? "live" : "idle";
+        snprintf(buf, sizeof(buf), "%-6lu %#-18llx %-20s %9.2f %9.2f %9.2f %8llu %7llu  %s\x1b[K\n",
+                 (unsigned long)r.pid, (unsigned long long)r.dec, label.c_str(),
+                 r.lufs, r.rms, r.peak, (unsigned long long)r.frames,
+                 (unsigned long long)r.skipped, state);
+        out += buf;
+    }
+    out += "\n" + gStatus + "\x1b[K\n";
+    out += "commands: dbchecker | dbcheck <userid> | map <decoder>=<userid> | quit\x1b[K\n> \x1b[K\x1b[J";
+    fwrite(out.data(), 1, out.size(), stdout);
+    fflush(stdout);
+}
+
+int Restore()
+{
+    std::vector<DWORD> pids;
+    FindProcesses(pids);
+    int fixed = 0;
+    for (DWORD pid : pids) {
+        uint8_t* base = FindModule(pid, L"discord_media_core.dll");
+        if (!base) continue;
+        HANDLE proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, pid);
+        if (!proc) continue;
+        uint8_t* entry = base + kEntryRva;
+        uint8_t cur[kPatchLen];
+        SIZE_T got = 0;
+        bool ours = ReadProcessMemory(proc, entry, cur, kPatchLen, &got) && got == kPatchLen &&
+                    cur[0] == 0x49 && cur[1] == 0xBB && cur[10] == 0x41 && cur[11] == 0xFF && cur[12] == 0xE3;
+        if (ours) {
+            DWORD oldProt = 0, tmp = 0;
+            VirtualProtectEx(proc, entry, kPatchLen, PAGE_EXECUTE_READWRITE, &oldProt);
+            WriteProcessMemory(proc, entry, kPrologue, kPatchLen, nullptr);
+            VirtualProtectEx(proc, entry, kPatchLen, oldProt, &tmp);
+            FlushInstructionCache(proc, entry, kPatchLen);
+            printf("  pid %lu: leftover tap restored\n", pid);
+            fixed++;
+        } else {
+            printf("  pid %lu: no leftover tap\n", pid);
+        }
+        CloseHandle(proc);
+    }
+    return fixed;
+}
+
+static std::vector<Tap> gTaps;
+static std::thread gPollThread;
+static bool gStarted = false;
+
+bool Start()
+{
+    if (gStarted) return true;
+    InterlockedExchange(&gRun, 1);
+    timeBeginPeriod(1);
+    std::thread(WriterThread).detach();
+
+    std::vector<DWORD> pids;
+    FindProcesses(pids);
+    for (DWORD pid : pids) {
+        uint8_t* base = FindModule(pid, L"discord_media_core.dll");
+        if (!base) continue;
+        Tap t;
+        t.pid = pid;
+        t.base = base;
+        if (InstallTap(t)) gTaps.push_back(t);
+    }
+    for (Tap& t : gTaps) gProcs.push_back(t.proc);
+    if (gTaps.empty()) {
+        Say("[db] no Discord process with a matching discord_media_core.dll: the decoder checker is off");
+        return false;
+    }
+
+    std::thread(SnifferThread).detach();
+    std::thread(MapperThread).detach();
+    gPollThread = std::thread([]() {
+        while (gRun) {
+            for (Tap& t : gTaps) Poll(t);
+            Sleep(1);
+        }
+    });
+    gStarted = true;
+    LogDebug("[db] decoder checker running; dbhelp lists its commands");
+    return true;
+}
+
+void Stop()
+{
+    if (!gStarted) return;
+    InterlockedExchange(&gRun, 0);
+    if (gPollThread.joinable()) gPollThread.join();
+    for (Tap& t : gTaps) {
+        RemoveTap(t);
+        CloseHandle(t.proc);
+    }
+    gTaps.clear();
+    gProcs.clear();
+    gStarted = false;
+    timeEndPeriod(1);
+}
+
+bool HandleCommand(const std::string& line)
+{
+    if (line.compare(0, 2, "db") != 0) return false;
+    return RunCommand(line);
+}
+
+}
+
 struct ConsoleTarget {
     DWORD pid = 0;
     HANDLE proc = nullptr;
@@ -2450,6 +4207,20 @@ static void ApplyBitrate(const std::vector<ConsoleTarget>& targets, int kbps)
     }
 }
 
+static void ApplyPacing(const std::vector<ConsoleTarget>& targets, int pps)
+{
+    int n = 0;
+    for (const ConsoleTarget& t : targets) {
+        DynamicConfig v;
+        if (!CfgRead(t.proc, t.cfg, &v)) continue;
+        v.pacingPps = pps;
+        if (!CfgWrite(t.proc, t.cfg, &v)) continue;
+        ++n;
+    }
+    if (pps > 0) printf("pacing %d pps -> %d process(es)\n", pps, n);
+    else printf("pacing no limit -> %d process(es)\n", n);
+}
+
 static void ApplyQuality(const std::vector<ConsoleTarget>& targets, const char* shown,
                          int DynamicConfig::*field, uint32_t request, int value)
 {
@@ -2522,15 +4293,18 @@ static bool ParseBandwidth(const char* a, int* out)
 static void PrintConsoleHelp()
 {
     printf("commands:\n"
-           "  gain <dB>        e.g. gain 20 (soft-clipped above 0.8, no cap)\n"
+           "  gain <dB>        e.g. gain 20 (linear boost, no cap, no limiter)\n"
            "  pan <-100..100>  e.g. pan -40 (towards left), pan 100 (towards right)\n"
            "  swap on|off      exchange L and R\n"
            "  bitrate <kbps>   1..1024; reaches the live encoder when one exists\n"
-           "  width <0..2>     side gain: 0 mono, 1 untouched, 2 double\n"
+           "  width <0..4>     side gain on the pumped send: 0 mono, 1 untouched, 2 double\n"
            "  complexity <0..10>              encoder effort, 10 = every tool opus has\n"
            "  bandwidth narrow|medium|wide|superwide|fullband\n"
            "                   ceiling in kHz (4/6/8/12/20) or by name\n"
            "  signal auto|voice|music         what the encoder tunes its model for\n"
+           "  highpass <hz|off> cut below this, 20..1000 Hz\n"
+           "  presence <0..12|off> clarity + bite EQ, dB of 3.5 kHz boost\n"
+           "  pacing <1..1000|0> packets per second (0 = no limit, dll default 100)\n"
            "  vbr on|off       variable bitrate\n"
            "  loss <0..100>    packet-loss hint, percent (live encoder only)\n"
            "  reset            OPUS_RESET_STATE on the live encoder\n"
@@ -2538,6 +4312,10 @@ static void PrintConsoleHelp()
            "  device <name>    point the pump at another endpoint (substring or\n"
            "                   \"default\"); also stops following the client input\n"
            "  follow on|off    follow the client's input device as it changes\n"
+           "  dbchecker        open a window with every user's decoded dB / LUFS / kbps\n"
+           "  dbchecker --detail  the same plus Opus mode, clip % and crest factor\n"
+           "  dbcheck <userid> [--detail]  open a separate window for one user\n"
+           "  dbstatus         who is mapped; also dbdebug, dbprobe <dec>, dbmap <dec>=<id>|<name>, dbhelp\n"
            "  status           pan/gain/quality/bitrate per process, plus the pump\n"
            "  help             this text\n"
            "  quit             leave the console (the client keeps the patch)\n");
@@ -2551,8 +4329,11 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt,
         if (prompt) {
             printf("Xores> ");
             fflush(stdout);
+            InterlockedExchange(&xdb::gPromptUp, 1);
         }
-        if (!fgets(line, sizeof(line), stdin)) {
+        char* gotLine = fgets(line, sizeof(line), stdin);
+        InterlockedExchange(&xdb::gPromptUp, 0);
+        if (!gotLine) {
             if (prompt) printf("\n(stdin closed) leaving the console; the client keeps the patch\n");
             return;
         }
@@ -2565,8 +4346,8 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt,
             PrintConsoleHelp();
         } else if (!strcmp(cmd, "gain")) {
             float db = (float)atof(arg);
-            if (db > 120.0f) db = 120.0f;
-            if (db < -120.0f) db = -120.0f;
+            if (db > 300.0f) db = 300.0f;
+            if (db < -300.0f) db = -300.0f;
             int n = ApplyBalance(targets, false, 0, true, db, false, false);
             printf("gain %+.1f dB -> %d process(es)\n", db, n);
         } else if (!strcmp(cmd, "pan")) {
@@ -2574,6 +4355,30 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt,
             if (p < -100 || p > 100) { printf("pan must be -100..100\n"); continue; }
             int n = ApplyBalance(targets, true, p, false, 0, false, false);
             printf("pan %+d -> %d process(es)\n", p, n);
+        } else if (!strcmp(cmd, "highpass") || !strcmp(cmd, "presence")) {
+            if (!pump) { printf("no source pump running; the EQ applies to the pumped send\n"); continue; }
+            const bool isHp = !strcmp(cmd, "highpass");
+            float hz = pump->hpHz, pres = pump->presenceDb;
+            if (!strcmp(arg, "off")) {
+                if (isHp) hz = 0.0f; else pres = 0.0f;
+            } else {
+                float v = (float)atof(arg);
+                if (isHp) {
+                    if (v < 20.0f || v > 1000.0f) { printf("highpass must be 20..1000 Hz, or off\n"); continue; }
+                    hz = v;
+                } else {
+                    if (v < 0.0f || v > 12.0f) { printf("presence must be 0..12 dB, or off\n"); continue; }
+                    pres = v;
+                }
+            }
+            pump->hpHz = hz;
+            pump->presenceDb = pres;
+            InterlockedIncrement(&pump->filtSeq);
+            if (isHp) {
+                if (hz > 0.0f) printf("highpass %.0f Hz\n", hz); else printf("highpass off\n");
+            } else {
+                if (pres > 0.0f) printf("presence +%.1f dB\n", pres); else printf("presence off\n");
+            }
         } else if (!strcmp(cmd, "swap")) {
             bool on = !strcmp(arg, "on") || !strcmp(arg, "1") || !strcmp(arg, "true");
             bool off = !strcmp(arg, "off") || !strcmp(arg, "0") || !strcmp(arg, "false");
@@ -2587,9 +4392,16 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt,
                 continue;
             }
             ApplyBitrate(targets, kb);
+        } else if (!strcmp(cmd, "pacing")) {
+            int pps = atoi(arg);
+            if (pps != 0 && (pps < 1 || pps > 1000)) {
+                printf("pacing must be 1..1000 pps, or 0 for no limit\n");
+                continue;
+            }
+            ApplyPacing(targets, pps);
         } else if (!strcmp(cmd, "width")) {
             float w = (float)atof(arg);
-            if (w < 0.0f || w > 2.0f) { printf("width must be 0..2\n"); continue; }
+            if (w < 0.0f || w > 4.0f) { printf("width must be 0..4\n"); continue; }
             int n = 0;
             for (const ConsoleTarget& t : targets) {
                 DynamicConfig v;
@@ -2704,6 +4516,8 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt,
                        (unsigned long long)hold, v.ctlResult);
             }
             if (pump) PrintPumpStatus(pump, "  pump:", true);
+        } else if (xdb::HandleCommand(line)) {
+
         } else {
             printf("unknown command '%s', try help\n", cmd);
         }
@@ -2712,6 +4526,8 @@ static void ConsoleLoop(const std::vector<ConsoleTarget>& targets, bool prompt,
 
 int main(int argc, char** argv)
 {
+
+    if (argc >= 3 && !strcmp(argv[1], "--view")) return xdb::ViewerMain(argv[2], argc >= 4 && !strcmp(argv[3], "--detail"));
     setvbuf(stdout, nullptr, _IONBF, 0);
     SetConsoleTitleA("Xores - Rust | Noxious");
     printf("Xores - Rust\n\n");
@@ -2730,15 +4546,34 @@ int main(int argc, char** argv)
     float gainDb = 0.0f;
     bool panSet = false, gainSet = false;
     bool swapLanes = false;
+    bool noDb = false;
+    float highpassHz = 0.0f;
+    float presenceDb = 0.0f;
+    int pacingPps = 0;
     for (int i = 1; i < argc; ++i) {
         if (!_stricmp(argv[i], "--help") || !_stricmp(argv[i], "-h")) {
             printf("usage: Xores.exe [options]\n"
                    "\n"
                    "patching (always available):\n"
                    "  --pan <-100..100>   balance law for a mono source / the fallback\n"
-                   "  --gain <dB>         boost, soft-clipped above 0.8, no cap\n"
+                   "  --gain <dB>         linear boost, no cap, no limiter\n"
                    "  --swap              exchange L and R on the way out\n"
+                   "  --highpass <hz>     cut everything below this, 20..1000 Hz (0 = off)\n"
+                   "  --presence <dB>     clarity + bite: cut 300 Hz mud, boost 3.5 kHz and\n"
+                   "                      10 kHz air, 0..12 dB (0 = off)\n"
+                   "  --pacing <1..1000>  packets per second, granularity of transmission\n"
+                   "                      (0 = no limit, uses dll default of 100 pps)\n"
                    "  --bitrate <1..1024> starting bitrate in kbps (default %d)\n"
+                   "  --keep-silence-guard  leave the encoder's energy guard stock: a frame\n"
+                   "                      at or above 1e9 energy is zeroed (patched by default,\n"
+                   "                      so a heavy boost is not muted; NaN is still cleared)\n"
+                   "  --keep-limiter      leave the capture AGC limiter (enable_limiter) stock;\n"
+                   "                      it is turned off by default and applies on the next join\n"
+                   "  --keep-bwe          leave the congestion-control field trials stock (RTT\n"
+                   "                      limit, loss ramp-up, probing, ALR growth); patched by\n"
+                   "                      default, applies from the next voice join\n"
+                   "  --no-db             leave the decoder checker (dbchecker / dbcheck) off\n"
+                   "  --dbrestore         restore Discord's decoder entry after a killed run\n"
                    "  --revert            restore the stock bytes in every patched process\n"
                    "\n"
                    "stereo source (on by default):\n"
@@ -2761,7 +4596,8 @@ int main(int argc, char** argv)
                    "  --stats             print live encoder counters, no patching\n"
                    "\n"
                    "after patching a console opens: gain <dB>, pan <-100..100>, swap on|off,\n"
-                   "bitrate <kbps>, width <0..2>, complexity <0..10>,\n"
+                   "highpass <hz|off>, presence <0..12|off>,\n"
+                   "bitrate <kbps>, width <0..4>, complexity <0..10>,\n"
                    "bandwidth narrow|medium|wide|superwide|fullband, signal auto|voice|music,\n"
                    "vbr on|off, devices, device <name>, follow on|off,\n"
                    "status, help, quit.\n"
@@ -2796,6 +4632,35 @@ int main(int argc, char** argv)
 
             if (gainDb > 120.0f) gainDb = 120.0f;
             if (gainDb < -120.0f) gainDb = -120.0f;
+        } else if (!_stricmp(argv[i], "--highpass") && i + 1 < argc) {
+            highpassHz = (float)atof(argv[++i]);
+            if (highpassHz != 0.0f && (highpassHz < 20.0f || highpassHz > 1000.0f)) {
+                printf("--highpass %g out of range (20..1000 Hz, 0 = off)\n", highpassHz);
+                return 2;
+            }
+        } else if (!_stricmp(argv[i], "--presence") && i + 1 < argc) {
+            presenceDb = (float)atof(argv[++i]);
+            if (presenceDb < 0.0f || presenceDb > 12.0f) {
+                printf("--presence %g out of range (0..12 dB, 0 = off)\n", presenceDb);
+                return 2;
+            }
+        } else if (!_stricmp(argv[i], "--pacing") && i + 1 < argc) {
+            pacingPps = (int)atoi(argv[++i]);
+            if (pacingPps != 0 && (pacingPps < 1 || pacingPps > 1000)) {
+                printf("--pacing %d out of range (1..1000 pps, 0 = no limit)\n", pacingPps);
+                return 2;
+            }
+        } else if (!_stricmp(argv[i], "--keep-silence-guard")) {
+            gKeepSilenceGuard = true;
+        } else if (!_stricmp(argv[i], "--keep-limiter")) {
+            gKeepLimiter = true;
+        } else if (!_stricmp(argv[i], "--keep-bwe")) {
+            gKeepBwe = true;
+        } else if (!_stricmp(argv[i], "--no-db")) {
+            noDb = true;
+        } else if (!_stricmp(argv[i], "--dbrestore")) {
+
+            return xdb::Restore() >= 0 ? 0 : 1;
         } else if (!_stricmp(argv[i], "--swap")) {
             swapLanes = true;
         } else if (!_stricmp(argv[i], "--revert")) {
@@ -2897,13 +4762,17 @@ int main(int argc, char** argv)
         printf("\n%s (pid %lu)\n", p.exe.c_str(), p.pid);
         if (listOnly) continue;
         if (statsMode) { PrintStats(im, a, p.pid); continue; }
-        if (!PatchOne(im, a, p.pid, bitrateKbps, bal, revertOnly))
+        if (!PatchOne(im, a, p.pid, bitrateKbps, bal, pacingPps, revertOnly))
             ok = false;
     }
 
     SourceArgs sa = {};
     sa.debug = debugMode;
     sa.printedState = -1;
+    sa.hpHz = highpassHz;
+    sa.presenceDb = presenceDb;
+    sa.pacingPps = pacingPps;
+    sa.filtSeq = 1;
     HANDLE pumpThread = nullptr;
     if (ok && !listOnly && !revertOnly && !statsMode && sourceName) {
 
@@ -2981,14 +4850,21 @@ int main(int argc, char** argv)
             ct.cfg = FindCfg(p.pid, mi, h);
             if (ct.cfg) targets.push_back(ct); else CloseHandle(h);
         }
-        if (targets.empty()) {
+
+        const bool dbOn = !noDb && xdb::Start();
+        if (targets.empty() && !dbOn) {
             printf("\nno live config block found; rejoin voice so the cave allocates one\n");
         } else {
-            printf("\nbitrate: %d kbps  channels: 2  pan: %+d  gain: %+.1f dB\n",
-                   bitrateKbps, bal.panPct, bal.gainDb);
+            if (targets.empty())
+                printf("\nno live config block yet (the Xores commands act once you rejoin voice); "
+                       "the decoder checker is running\n");
+            else
+                printf("\nbitrate: %d kbps  channels: 2  pan: %+d  gain: %+.1f dB\n",
+                       bitrateKbps, bal.panPct, bal.gainDb);
             if (tty) PrintConsoleHelp();
             ConsoleLoop(targets, tty, pumpThread ? &sa : nullptr);
         }
+        if (dbOn) xdb::Stop();
         for (ConsoleTarget& t : targets) CloseHandle(t.proc);
         if (pumpThread) {
 
