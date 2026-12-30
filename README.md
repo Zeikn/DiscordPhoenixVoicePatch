@@ -576,4 +576,6 @@ ring produced / sent / hold / mirrored   <- pump health
 
 Honestly, I got no more plans to update the patcher anymore unless something breaks in the code itself, for the offsets part, just use ai if you are not smart enough to do it yourself, i already gave the source to the offset dumper
 
+will add the standalone db checker later
+
 Made By Noxious | 13/12/2026 | Updated on 18/12/2026
