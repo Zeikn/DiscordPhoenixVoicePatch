@@ -1,3 +1,7 @@
+// Xores - Discord voice patcher
+// Copyright (c) 2026 Noxious
+// Licensed under the MIT License.
+// See LICENSE for details.
 
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
