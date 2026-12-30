@@ -1,5 +1,5 @@
 //   offset_dumper.exe [--dll <path>] [--out <dir>] [--quiet]
-
+// old references of xcon2.cpp are basically Xores.cpp, xcon2.cpp was the old name of the patcher
 
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
