@@ -1,0 +1,176 @@
+xcon2 offset dump
+dll      : ..\discord_media_core.dll
+size     : 87055288 bytes
+.text    : rva 0x1000  54341958 bytes
+module   : not loaded in any live process
+generated: 2026-12-21 20:29:19
+
+section 1: Xcon used offsets
+site                       rva         va          how        hits bytes                status
+--------------------------------------------------------------------------------------------------------------
+encoder create             0x16736a0   -           signature  1    56 57 53 48 83 ec 30 89 ok
+channels byte              0x16736c5   -           derived    0    41 0f b6 d0 ff c2 41 0f ok
+channel bits byte          0x16736a9   -           derived    0    44 89 c3 48 89 ce c7 44 ok
+sample rate byte           0x16736b7   -           derived    0    0f b6 c2 48 8d 0d bf bb ok
+encoder ctl                0x1673470   -           signature  1    56 48 83 ec 20 48 89 ce ok
+opus_encoder_ctl           0x2c30470   -           derived    0    89 54 24 10 4c 89 44 24 ok
+dtx wrapper                0x16737c0   -           signature  1    56 48 83 ec 20 48 89 ce ok
+dtx bool byte              0x16737c8   -           derived    0    45 0f b6 c0 48 8b 4a 28 ok
+fec wrapper                0x1673620   -           signature  1    56 48 83 ec 20 48 89 ce ok
+fec bool byte              0x1673628   -           derived    0    45 0f b6 c0 48 8b 4a 28 ok
+capture site               0x7514e4    -           signature  1    66 83 bd 38 21 00 00 01 ok
+capture channels           0x7514eb    -           derived    0    01 48 8b 8d 88 21 00 00 ok
+encode call fill           0x7516f6    -           signature  1    48 89 44 24 20 48 c7 44 ok
+encode call fill target    0x16734d0   -           derived    0    41 56 56 57 55 53 48 83 ok
+encode call silence        0x7518dc    -           signature  1    48 89 44 24 20 48 c7 44 ok
+encode call silence target 0x16734d0   -           derived    0    41 56 56 57 55 53 48 83 ok
+encode ffi entry           0x16734d0   -           hardcoded  0    41 56 56 57 55 53 48 83 hardcoded
+agc limiter sig            0x818918    -           signature  1    c7 84 24 c0 00 00 00 03 ok
+agc limiter byte           0x81892a    -           derived    0    01 80 be f9 15 00 00 00 ok
+silence guard sig          0x2c34663   -           signature  1    0f 2f c8 76 08 0f 2e c0 ok
+silence guard jbe          0x2c34666   -           derived    0    76 08 0f 2e c0 49 8b dc ok
+bwe rtt limit              0x41c9154   -           string     1    MaxRttLimit/limit:1500ms,floor:100kbps/WebRTC-DontIncreaseDelayB ok
+bwe loss ramp              0x41c908c   -           string     1    BwRampupUpperBoundFactor:1.5/WebRTC-Bwe-RobustThroughputEstimato ok
+bwe probe step             0x3495195   -           string     1    ExponentialProbing/step_size:3/WebRTC-Bwe-InitialProbing/p1:6,p2 ok
+bwe probe first            0x34951bf   -           string     1    InitialProbing/p1:6,p2:0/video packetization is failing (the enc ok
+bwe alr growth             0x41c917b   -           string     1    WebRTC-DontIncreaseDelayBasedBweInAlr/Enabled/WebRTC-BweBackOffF ok
+
+encoder create             opus encoder create FFI wrapper; the stereo, channel-bits and sample-rate bytes live in it
+channels byte              41 0F B6 D0 FF C2 -> BA 02 00 00 00 90 (channels handed to opus_encoder_create)
+channel bits byte          44 89 C3 -> B3 01 90 (channels-1 stored as the sample shift)
+sample rate byte           0F B6 C2 -> 6A 04 58 (48 kHz)
+encoder ctl                set_bitrate FFI wrapper; replaced by the quality-ctl replica
+opus_encoder_ctl           call inside the wrapper; the replica and the live console call it
+dtx wrapper                opus_encoder_ctl(..., OPUS_SET_DTX) wrapper
+dtx bool byte              45 0F B6 C0 -> forces the dtx flag off
+fec wrapper                opus_encoder_ctl(..., OPUS_SET_INBAND_FEC) wrapper
+fec bool byte              45 0F B6 C0 -> forces inband FEC off
+capture site               mixdown entry the capture cave hooks; not on the send path in this build
+capture channels           the cmp immediate the capture cave changes to 2
+encode call fill           normal-path opus_encode_float call site; the E8 inside it sits at 0x751712
+encode call fill target    must equal the encode FFI entry below
+encode call silence        silence-path opus_encode_float call site; the E8 inside it sits at 0x751905
+encode call silence target must equal the encode FFI entry below
+encode ffi entry           no signature in this build; hardcoded, the stereo cave jumps here
+agc limiter sig            WebRTC APM gain controller 1 defaults on the stack (dword 0x00090003, then enable_limiter)
+agc limiter byte           enable_limiter immediate 01 -> 00 (limiter off, applies on the next join)
+silence guard sig          opus_encode_native energy guard (comiss against 1e9f, then zero the frame)
+silence guard jbe          76 08 -> EB 00 (1e9 branch falls through to the NaN test)
+bwe rtt limit              field trial text -> limit:9999ms,floor:900kbps
+bwe loss ramp              field trial text -> BwRampupUpperBoundFactor:3.0
+bwe probe step             field trial text -> step_size:6
+bwe probe first            field trial text -> p1:9,p2:0
+bwe alr growth             field trial key -> ...BweInAlx/Enabled/ (ALR growth gate off)
+
+section 2: reference offsets (resolved but not patched by xcon2)
+site                       rva         va          how        hits bytes                status
+--------------------------------------------------------------------------------------------------------------
+libopus version string     0x444af90   -           string     1    libopus 1.6.1        ok
+opus_encoder string        0x4464921   -           string     1    opus_encoder.c       ok
+opus_decoder string        0x4464a31   -           string     1    opus_decoder.c       ok
+vbr wrapper                0x1673800   -           signature  1    56 48 83 ec 20 48 89 ce ok
+complexity wrapper         0x16735e0   -           signature  1    56 48 83 ec 20 48 89 ce ok
+loss wrapper               0x1673660   -           signature  1    56 48 83 ec 20 48 89 ce ok
+encoder reset wrapper      0x1673430   -           signature  1    56 48 83 ec 20 48 89 ce ok
+opus_decoder.c string      0x4464a31   -           string     1    opus_decoder.c       ok
+celt assert string         0x444505a   -           string     1    celt_enc != NULL     ok
+silk assert string         0x444b7b0   -           string     5    internalSampleRate == 16000 ok
+libvpx string              0x33dcc67   -           string     29   libvpx               ok
+dav1d string               0x33dcc62   -           string     29   dav1dlibvpx          ok
+openh264 string            0x29bd06    -           string     5    openh264I9           ok
+screen_share key           0x33e0a75   -           string     7    screen_sharenatived3d11_needs_sharecpu_yuvtone_maps_yuvcpu_rgban ok
+screenshare capture string 0x4000e4d   -           string     1    screenshareFrames    ok
+ss method fn               0x3b78be    -           signature  1    48 8d 15 38 10 05 03 41 ok
+ss size fn                 0x3b7995    -           signature  1    48 8d 15 b0 c5 04 03 41 ok
+video_encoder key          0x33e1a7c   -           string     24   video_encoder_experimentsencoder_sessionav_sync_rate_skew_correc ok
+video_decoder key          0x3402d30   -           string     6    video_decoder_fadeo_input_deviceset_video_input_t_capture_picker ok
+webrtc vad string          0x3462893   -           string     1    WebRTC VADvideo encoder overrides applied ok
+neteq string               0x3495900   -           string     6    NetEq refused packets or lost audio since the last reportNetEq e ok
+ffi set_attenuation        0x3c1736    -           signature  1    48 8d 15 ae 3c 04 03 48 ok
+ffi set_video_codec_denylist 0x3c1339    -           signature  1    48 8d 15 49 3f 04 03 48 ok
+ffi set_bandwidth_estimation_experiments 0x3c149f    -           signature  1    48 8d 15 b6 3e 04 03 48 ok
+vp mono_output             0x3ad6f4    -           signature  1    48 8d 15 24 76 05 03 eb ok
+vp vad_threshold_db        0x3326cc    -           signature  1    48 8d 05 ee 22 0d 03 48 ok
+vp vad_auto_threshold      0x33270e    -           signature  1    48 8d 05 bc 22 0d 03 48 ok
+vp ptt_release_delay_ms    0x33274d    -           signature  1    48 8d 05 9c 22 0d 03 48 ok
+vp noise_suppression       0x33225c    -           signature  1    48 8d 05 b2 27 0d 03 48 ok
+vp echo_cancellation       0x3321db    -           signature  1    48 8d 05 22 28 0d 03 48 ok
+vp automatic_gain_control  0x33229b    -           signature  1    48 8d 05 96 27 0d 03 48 ok
+vp krisp_vad_agc           0x3391d3    -           signature  1    48 8d 05 e8 fd 0c 03 48 ok
+ffi name set_user_volume   0x340512c   -           string     1    set_user_volumeset_user_codecsset_remote_video_layersset_user_pa ok
+ffi name set_user_pan      0x3405161   -           string     1    set_user_panset_user_positionset_user_source_gainset_local_strea ok
+ffi name set_user_position 0x340516d   -           string     1    set_user_positionset_user_source_gainset_local_streamsset_remote ok
+ffi name set_keyframe_interval 0x34052d0   -           string     1    set_keyframe_intervalset_stageset_video_encoder_latency_profiles ok
+ffi name set_capture_overrides 0x34052bb   -           string     1    set_capture_overridesset_keyframe_intervalset_stageset_video_enc ok
+ffi name set_soundshare_source 0x3405250   -           string     1    set_soundshare_sourceset_soundshare_discard_rear_channelsset_vid ok
+ffi name set_qos           0x34053fa   -           string     1    set_qosset_voice_bitrateset_video_qualityrequest_statsrequest_fu ok
+ffi name set_video_encoder_denylist 0x34052a1   -           string     1    set_video_encoder_denylistset_capture_overridesset_keyframe_inte ok
+ffi name voice_monitor     0x33db789   -           string     5    voice_monitorrecordingpreviews ok
+ffi name set_vad           0x340505d   -           string     1    set_vadset_ptt_modeset_input_modeset_ptt_activeset_self_muteset_ ok
+ffi name set_ptt_mode      0x3405064   -           string     1    set_ptt_modeset_input_modeset_ptt_activeset_self_muteset_self_de ok
+screen_share settings      0xe2448     -           signature  1    48 8d 05 26 e6 2f 03 48 ok
+screen_share state         0xe2b0f     -           signature  1    48 8d 05 5f df 2f 03 48 ok
+video_encoder_experiments  0xceb8e     -           signature  1    48 8d 05 e7 2e 31 03 48 ok
+screenshareFrames site     0x17318ef   -           signature  1    48 8d 15 57 f5 8c 02 41 ok
+neteq report site          0xa3a4f0    -           signature  1    48 8d 05 09 b4 a5 02 66 ok
+opus ctl switch            0x2c2d771   -           hardcoded  0    ba aa 0f 00 00 44 89 43 hardcoded
+pacing cap dword           0x96671     -           hardcoded  0    64 00 00 00 e8 c6 a1 a5 hardcoded
+speaking_while_muted       0x3535b02   -           string     1    speaking_while_mutedvoice_gate ok
+voice_gate string          0x33e1887   -           string     6    voice_gateway_protocol_versiondesktop_general_perfios_video_stab ok
+stereo_send key            0x33e1fff   -           string     4    stereo_sendtextureuse_krispneed ok
+
+libopus version string     embedded libopus version string (matches 1.x); identifies the codec core in this DLL
+opus_encoder string        encoder type name in the static libopus; first hit is inside opus_encoder_init
+opus_decoder string        decoder type name in the static libopus; first hit is inside opus_decoder_init
+vbr wrapper                opus_encoder_ctl(..., OPUS_SET_VBR) wrapper; bool byte in r8b like dtx/fec
+complexity wrapper         opus_encoder_ctl(..., OPUS_SET_COMPLEXITY) wrapper; value passed as int in r8d
+loss wrapper               opus_encoder_ctl(..., OPUS_SET_PACKET_LOSS_PERC) wrapper
+encoder reset wrapper      opus_encoder_ctl(..., OPUS_RESET_STATE = 4028) wrapper
+opus_decoder.c string      rust opus-sys crate path naming opus_decoder.c; marks the decode-side code
+celt assert string         celt-mode assertion inside the static libopus; the celt encoder internals are near it
+silk assert string         silk-mode assertion inside the static libopus; the silk internals are near it
+libvpx string              VP8/VP9 decoder family marker (29 hits, in the codec-name table)
+dav1d string               AV1 decoder marker, same codec-name table as libvpx
+openh264 string            H.264 encoder marker, in a symbol-name blob
+screen_share key           screenshare preference/feature key (7 hits: capture + share settings)
+screenshare capture string screenshare capture path string (CaptureKit/pipewire/x11 Frames table)
+ss method fn               capture-settings serializer (capture_method enum: tag u32 @rbx+0x30, payload @+0x34); the lea anchors on the 'capture_method' key literal
+ss size fn                 capture-settings serializer (width u32 @rbx+0, height @+4, fps @+8); the lea anchors on the 'width' key literal
+video_encoder key          video encoder experiment/settings key (24 hits)
+video_decoder key          video decoder fallback/settings key
+webrtc vad string          voice-activity log string of the overuse gate
+neteq string               NetEq jitter-buffer marker (6 hits)
+ffi set_attenuation        engine FFI command arm (ducking others by attenuation level)
+ffi set_video_codec_denylist engine FFI command arm (deny video codec by name)
+ffi set_bandwidth_estimation_experiments engine FFI command arm (flip bandwidth-estimation experiments)
+vp mono_output             voice settings reader: mono output flag (name string lea)
+vp vad_threshold_db        voice settings reader: manual VAD threshold (immediate 0x10)
+vp vad_auto_threshold      voice settings reader: automatic VAD threshold (immediate 0x12)
+vp ptt_release_delay_ms    voice settings reader: PTT release delay (immediate 0x14)
+vp noise_suppression       voice settings reader: noise suppression flag (immediate 0x11)
+vp echo_cancellation       voice settings reader: echo cancellation flag (immediate 0x11)
+vp automatic_gain_control  voice settings reader: AGC flag (immediate 0x16)
+vp krisp_vad_agc           voice settings reader: krisp vad+agc model flag (immediate 0x0d)
+ffi name set_user_volume   engine FFI command name (per-user volume)
+ffi name set_user_pan      engine FFI command name (per-user pan)
+ffi name set_user_position engine FFI command name (per-user spatial position)
+ffi name set_keyframe_interval engine FFI command name (share keyframe cadence)
+ffi name set_capture_overrides engine FFI command name (the engine's own fps/res override path)
+ffi name set_soundshare_source engine FFI command name (soundshare routing)
+ffi name set_qos           engine FFI command name (transport QoS hints)
+ffi name set_video_encoder_denylist engine FFI command name (deny encoder by name)
+ffi name voice_monitor     engine FFI command name (local voice monitoring)
+ffi name set_vad           engine FFI command name (VAD on/off or mode)
+ffi name set_ptt_mode      engine FFI command name (push-to-talk mode)
+screen_share settings      screen_share key -> settings object init (capture/share path)
+screen_share state         second screen_share reader: share-state settings object
+video_encoder_experiments  lea loading the video_encoder_experiments key into the video encoder settings object
+screenshareFrames site     screenshare capture path: the struct filled with the screenshareFrames key
+neteq report site          NetEq lost/refused-packet report; foothold for per-stream RX stats
+opus ctl switch            inside the static opus_encoder_ctl dispatch (ctl immediates 4000..4036 cluster 0x2C2D000..0x2C36000); reference only
+pacing cap dword           dword 100 read as the packets-per-second ceiling; not patched yet (needs a cave)
+speaking_while_muted       mute-related event name in the voice engine; first hit listed
+voice_gate string          voice gate setting name, next to speaking_while_muted
+stereo_send key            stereo send setting key (voice engine)
+
+summary: 79 sites (26 used + 53 reference), 31 by signature, 3 hardcoded, 34 by string scan, 0 failed
